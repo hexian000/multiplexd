@@ -10,6 +10,8 @@
  * Jyrki Alakuijala).
  * @details Like the reference, the input is read as little-endian words on
  * every host, so each result is host-independent. Not cryptographic.
+ * Each unsigned char input slot contributes its low eight bits.
+ * Serialized seeds and results use one octet per slot.
  * @{
  */
 

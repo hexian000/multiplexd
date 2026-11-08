@@ -26,7 +26,7 @@ time_delta(const int_fast64_t now, const int_fast64_t then)
 	return (uint_fast64_t)now - (uint_fast64_t)then;
 }
 
-/* As time advances, update the 1st, 2nd, and 3rd best slots. */
+/* As time advances, update the estimate and its backup samples. */
 static int_fast64_t subwin_update(
 	struct wndfilter *restrict w, const int_fast64_t wnd,
 	const struct wndfilter_sample *restrict val)

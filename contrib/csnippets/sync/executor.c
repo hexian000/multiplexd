@@ -187,7 +187,7 @@ void executor_join(struct executor *e)
 	e->exit_flag = true;
 	/* Broadcast under the lock, as enqueue and executor_detach do. On this
 	 * (non-detached) path no worker frees the executor, so the after-unlock
-	 * broadcast was safe -- but signalling under the lock keeps all five
+	 * broadcast was safe -- but signaling under the lock keeps all five
 	 * notify sites in the module consistent and needs no such invariant. */
 	THRD_ASSERT(cnd_broadcast(&e->cond));
 	THRD_ASSERT(mtx_unlock(&e->mu));

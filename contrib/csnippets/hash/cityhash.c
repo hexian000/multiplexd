@@ -40,73 +40,73 @@
 #include <stdint.h>
 
 /* Some primes between 2^63 and 2^64 for various uses. */
-static const uint_least64_t k0 = UINT64_C(0xc3a5c85c97cb3127);
-static const uint_least64_t k1 = UINT64_C(0xb492b66fbe98f273);
-static const uint_least64_t k2 = UINT64_C(0x9ae16a3b2f90404f);
+static const unsigned long long k0 = UINT64_C(0xc3a5c85c97cb3127);
+static const unsigned long long k1 = UINT64_C(0xb492b66fbe98f273);
+static const unsigned long long k2 = UINT64_C(0x9ae16a3b2f90404f);
 
-/* uint_fast64_t may exceed 64 bits, so mask after a right shift (rotate,
- * the mixes below) and inside BSWAP64(); +, *, ^, << and write_uint64_le()
- * already keep/emit only the low 64 bits. */
+/* Unsigned long long has at least 64 bits and never promotes to signed int.
+ * Discard extra high bits before right shifts and at the result boundary. */
 #define M64(x) ((x) & UINT64_C(0xffffffffffffffff))
 
 /* Bitwise right rotate within 64 bits. */
-static inline uint_fast64_t rotr64(const uint_fast64_t x, const unsigned int r)
+static inline unsigned long long
+rotr64(const unsigned long long x, const unsigned int r)
 {
-	const uint_fast64_t v = M64(x);
+	const unsigned long long v = M64(x);
 	/* A shift by the operand width is undefined, so r == 0 must not reach
 	 * `v << 64`. Upstream CityHash guards this explicitly; every call here
 	 * passes a non-zero literal, for which the ternary folds away. */
 	return r == 0 ? v : M64((v >> r) | (v << (64u - r)));
 }
 
-static inline uint_fast64_t shift_mix(uint_fast64_t v)
+static inline unsigned long long shift_mix(unsigned long long v)
 {
 	v = M64(v);
 	return v ^ (v >> 47u);
 }
 
 /* Murmur-inspired 128->64 bit mix. */
-static inline uint_fast64_t
-hash16mul(const uint_fast64_t u, const uint_fast64_t v, const uint_fast64_t mul)
+static inline unsigned long long hash16mul(
+	const unsigned long long u, const unsigned long long v,
+	const unsigned long long mul)
 {
-	uint_fast64_t a = M64((u ^ v) * mul);
+	unsigned long long a = M64((u ^ v) * mul);
 	a ^= a >> 47u;
-	uint_fast64_t b = M64((v ^ a) * mul);
+	unsigned long long b = M64((v ^ a) * mul);
 	b ^= b >> 47u;
 	b = M64(b * mul);
 	return b;
 }
 
-static inline uint_fast64_t
-HashLen16(const uint_fast64_t u, const uint_fast64_t v)
+static inline unsigned long long
+HashLen16(const unsigned long long u, const unsigned long long v)
 {
 	return hash16mul(u, v, UINT64_C(0x9ddfea08eb382d69));
 }
 
-static uint_fast64_t HashLen0to16(const unsigned char *restrict s, size_t len)
+static unsigned long long
+HashLen0to16(const unsigned char *restrict s, size_t len)
 {
 	if (len >= 8) {
-		uint_fast64_t mul = k2 + len * 2;
-		uint_fast64_t a = read_uint64_le(s) + k2;
-		uint_fast64_t b = read_uint64_le(s + len - 8);
-		uint_fast64_t c = rotr64(b, 37) * mul + a;
-		uint_fast64_t d = (rotr64(a, 25) + b) * mul;
+		unsigned long long mul = k2 + len * 2;
+		unsigned long long a = read_uint64_le(s) + k2;
+		unsigned long long b = read_uint64_le(s + len - 8);
+		unsigned long long c = rotr64(b, 37) * mul + a;
+		unsigned long long d = (rotr64(a, 25) + b) * mul;
 		return hash16mul(c, d, mul);
 	}
 	if (len >= 4) {
-		uint_fast64_t mul = k2 + len * 2;
-		uint_fast64_t a = read_uint32_le(s);
+		unsigned long long mul = k2 + len * 2;
+		unsigned long long a = read_uint32_le(s);
 		return hash16mul(
 			len + (a << 3), read_uint32_le(s + len - 4), mul);
 	}
 	if (len > 0) {
-		uint_fast8_t a = (uint_fast8_t)(s[0]);
-		uint_fast8_t b = (uint_fast8_t)(s[len >> 1]);
-		uint_fast8_t c = (uint_fast8_t)(s[len - 1]);
-		uint_fast32_t y =
-			(uint_fast32_t)(a) + ((uint_fast32_t)(b) << 8);
-		uint_fast32_t z =
-			(uint_fast32_t)(len) + ((uint_fast32_t)(c) << 2);
+		const unsigned int a = s[0] & 0xffu;
+		const unsigned int b = s[len >> 1] & 0xffu;
+		const unsigned int c = s[len - 1] & 0xffu;
+		const unsigned int y = a + (b << 8);
+		const unsigned int z = (unsigned int)len + (c << 2);
 		return shift_mix(y * k2 ^ z * k0) * k2;
 	}
 	return k2;
@@ -114,14 +114,14 @@ static uint_fast64_t HashLen0to16(const unsigned char *restrict s, size_t len)
 
 /* This probably works well for 16-byte strings as well, but it may be overkill
  * in that case. */
-static inline uint_fast64_t
+static inline unsigned long long
 HashLen17to32(const unsigned char *restrict s, size_t len)
 {
-	uint_fast64_t mul = k2 + len * 2;
-	uint_fast64_t a = read_uint64_le(s) * k1;
-	uint_fast64_t b = read_uint64_le(s + 8);
-	uint_fast64_t c = read_uint64_le(s + len - 8) * mul;
-	uint_fast64_t d = read_uint64_le(s + len - 16) * k2;
+	unsigned long long mul = k2 + len * 2;
+	unsigned long long a = read_uint64_le(s) * k1;
+	unsigned long long b = read_uint64_le(s + 8);
+	unsigned long long c = read_uint64_le(s + len - 8) * mul;
+	unsigned long long d = read_uint64_le(s + len - 16) * k2;
 	return hash16mul(
 		rotr64(a + b, 43) + rotr64(c, 30) + d,
 		a + rotr64(b + k2, 18) + c, mul);
@@ -130,12 +130,13 @@ HashLen17to32(const unsigned char *restrict s, size_t len)
 /* Return a 16-byte hash for 48 bytes. Quick and dirty.
  * Callers do best to use "random-looking" values for a and b. */
 static inline void WeakHashLen32WithSeeds(
-	uint_fast64_t *restrict hash, uint_fast64_t w, uint_fast64_t x,
-	uint_fast64_t y, uint_fast64_t z, uint_fast64_t a, uint_fast64_t b)
+	unsigned long long *restrict hash, unsigned long long w,
+	unsigned long long x, unsigned long long y, unsigned long long z,
+	unsigned long long a, unsigned long long b)
 {
 	a += w;
 	b = rotr64(b + a + z, 21);
-	const uint_fast64_t c = a;
+	const unsigned long long c = a;
 	a += x;
 	a += y;
 	b += rotr64(a, 44);
@@ -146,8 +147,8 @@ static inline void WeakHashLen32WithSeeds(
 
 /* Return a 16-byte hash for s[0] ... s[31], a, and b. Quick and dirty. */
 static inline void WeakHashLen32WithSeedsStr(
-	uint_fast64_t *restrict hash, const unsigned char *restrict s,
-	uint_fast64_t a, uint_fast64_t b)
+	unsigned long long *restrict hash, const unsigned char *restrict s,
+	unsigned long long a, unsigned long long b)
 {
 	WeakHashLen32WithSeeds(
 		hash, read_uint64_le(s), read_uint64_le(s + 8),
@@ -155,30 +156,30 @@ static inline void WeakHashLen32WithSeedsStr(
 }
 
 /* Return an 8-byte hash for 33 to 64 bytes. */
-static inline uint_fast64_t
+static inline unsigned long long
 HashLen33to64(const unsigned char *restrict s, size_t len)
 {
-	uint_fast64_t mul = k2 + len * 2;
-	uint_fast64_t a = read_uint64_le(s) * k2;
-	uint_fast64_t b = read_uint64_le(s + 8);
-	uint_fast64_t c = read_uint64_le(s + len - 24);
-	uint_fast64_t d = read_uint64_le(s + len - 32);
-	uint_fast64_t e = read_uint64_le(s + 16) * k2;
-	uint_fast64_t f = read_uint64_le(s + 24) * 9;
-	uint_fast64_t g = read_uint64_le(s + len - 8);
-	uint_fast64_t h = read_uint64_le(s + len - 16) * mul;
-	uint_fast64_t u = rotr64(a + g, 43) + (rotr64(b, 30) + c) * 9;
-	uint_fast64_t v = ((a + g) ^ d) + f + 1;
-	uint_fast64_t w = BSWAP64((u + v) * mul) + h;
-	uint_fast64_t x = rotr64(e + f, 42) + c;
-	uint_fast64_t y = (BSWAP64((v + w) * mul) + g) * mul;
-	uint_fast64_t z = e + f + c;
+	unsigned long long mul = k2 + len * 2;
+	unsigned long long a = read_uint64_le(s) * k2;
+	unsigned long long b = read_uint64_le(s + 8);
+	unsigned long long c = read_uint64_le(s + len - 24);
+	unsigned long long d = read_uint64_le(s + len - 32);
+	unsigned long long e = read_uint64_le(s + 16) * k2;
+	unsigned long long f = read_uint64_le(s + 24) * 9ull;
+	unsigned long long g = read_uint64_le(s + len - 8);
+	unsigned long long h = read_uint64_le(s + len - 16) * mul;
+	unsigned long long u = rotr64(a + g, 43) + (rotr64(b, 30) + c) * 9;
+	unsigned long long v = ((a + g) ^ d) + f + 1;
+	unsigned long long w = BSWAP64((u + v) * mul) + h;
+	unsigned long long x = rotr64(e + f, 42) + c;
+	unsigned long long y = (BSWAP64((v + w) * mul) + g) * mul;
+	unsigned long long z = e + f + c;
 	a = BSWAP64((x + z) * mul + y) + b;
 	b = shift_mix((z + a) * mul + d + h) * mul;
 	return b + x;
 }
 
-static uint_fast64_t CityHash64(const void *restrict ptr, size_t len)
+static unsigned long long CityHash64(const void *restrict ptr, size_t len)
 {
 	const unsigned char *s = ptr;
 	if (len <= 32) {
@@ -193,20 +194,21 @@ static uint_fast64_t CityHash64(const void *restrict ptr, size_t len)
 
 	/* For strings over 64 bytes we hash the end first, and then as we
 	 * loop we keep 56 bytes of state: v, w, x, y, and z. */
-	uint_fast64_t x = read_uint64_le(s + len - 40);
-	uint_fast64_t y =
-		read_uint64_le(s + len - 16) + read_uint64_le(s + len - 56);
-	uint_fast64_t z = HashLen16(
-		read_uint64_le(s + len - 48) + len,
+	unsigned long long x = read_uint64_le(s + len - 40);
+	unsigned long long y =
+		(unsigned long long)read_uint64_le(s + len - 16) +
+		read_uint64_le(s + len - 56);
+	unsigned long long z = HashLen16(
+		(unsigned long long)read_uint64_le(s + len - 48) + len,
 		read_uint64_le(s + len - 24));
-	uint_fast64_t v[2];
+	unsigned long long v[2];
 	WeakHashLen32WithSeedsStr(v, s + len - 64, len, z);
-	uint_fast64_t w[2];
+	unsigned long long w[2];
 	WeakHashLen32WithSeedsStr(w, s + len - 32, y + k1, x);
 	x = x * k1 + read_uint64_le(s);
 
 	/* Decrease len to the nearest multiple of 64, and operate on 64-byte chunks. */
-	len = (len - 1) & ~(size_t)(63);
+	len = ((len - 1) / 64u) * 64u;
 	do {
 		x = rotr64(x + y + v[0] + read_uint64_le(s + 8), 37) * k1;
 		y = rotr64(y + v[1] + read_uint64_le(s + 48), 42) * k1;
@@ -225,15 +227,15 @@ static uint_fast64_t CityHash64(const void *restrict ptr, size_t len)
 		HashLen16(v[1], w[1]) + x);
 }
 
-static uint_fast64_t CityHash64WithSeeds(
-	const void *restrict ptr, size_t len, uint_fast64_t seed0,
-	uint_fast64_t seed1)
+static unsigned long long CityHash64WithSeeds(
+	const void *restrict ptr, size_t len, unsigned long long seed0,
+	unsigned long long seed1)
 {
 	return HashLen16(CityHash64(ptr, len) - seed0, seed1);
 }
 
-static uint_fast64_t
-CityHash64WithSeed(const void *restrict ptr, size_t len, uint_fast64_t seed)
+static unsigned long long CityHash64WithSeed(
+	const void *restrict ptr, size_t len, unsigned long long seed)
 {
 	return CityHash64WithSeeds(ptr, len, k2, seed);
 }
@@ -244,10 +246,10 @@ static void CityMurmur(
 	unsigned char hash[restrict 16], const unsigned char *restrict s,
 	size_t len, const unsigned char seed[restrict 16])
 {
-	uint_fast64_t a = read_uint64_le(seed);
-	uint_fast64_t b = read_uint64_le(seed + 8u);
-	uint_fast64_t c = 0;
-	uint_fast64_t d = 0;
+	unsigned long long a = read_uint64_le(seed);
+	unsigned long long b = read_uint64_le(seed + 8u);
+	unsigned long long c = 0;
+	unsigned long long d = 0;
 	if (len <= 16) {
 		a = shift_mix(a * k1) * k1;
 		c = b * k1 + HashLen0to16(s, len);
@@ -287,10 +289,10 @@ static void CityHash128WithSeed(
 
 	/* We expect len >= 128 to be the common case.  Keep 56 bytes of state:
 	 * v, w, x, y, and z. */
-	uint_fast64_t v[2], w[2];
-	uint_fast64_t x = read_uint64_le(seed);
-	uint_fast64_t y = read_uint64_le(seed + 8u);
-	uint_fast64_t z = len * k1;
+	unsigned long long v[2], w[2];
+	unsigned long long x = read_uint64_le(seed);
+	unsigned long long y = read_uint64_le(seed + 8u);
+	unsigned long long z = len * k1;
 	v[0] = rotr64(y ^ k1, 49) * k1 + read_uint64_le(s);
 	v[1] = rotr64(v[0], 42) * k1 + read_uint64_le(s + 8);
 	w[0] = rotr64(y + z, 35) * k1 + x;

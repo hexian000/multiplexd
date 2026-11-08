@@ -11,6 +11,7 @@
  * @defgroup fnv1a
  * @brief Fowler/Noll/Vo FNV-1a hash, 32-bit and 64-bit.
  * @details Not cryptographic.
+ * Each unsigned char input slot contributes its low eight bits.
  * @{
  */
 

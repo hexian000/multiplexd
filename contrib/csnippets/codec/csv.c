@@ -22,10 +22,13 @@ int csv_escape(char *restrict buf, size_t maxlen, const char *restrict field)
 	} while (0)
 
 	/* Check if quoting is needed */
-	if (strpbrk(field, "\"\r\n,") == NULL) {
-		/* No quoting needed, copy directly */
-		for (; *field != '\0'; field++) {
-			WRITE_CH(*field);
+	const size_t plain = strcspn(field, "\"\r\n,");
+	if (field[plain] == '\0') {
+		/* The search already measured the field; copy only what fits. */
+		w = plain;
+		if (maxlen > 0) {
+			const size_t n = w < maxlen ? w : maxlen - 1;
+			memcpy(buf, field, n);
 		}
 	} else {
 		/* Quoting needed: add opening quote */
@@ -129,7 +132,7 @@ csv_scanfield(char *restrict buf, char **restrict field, char *restrict sep)
 	}
 	/* A non-NULL but empty buffer is one empty field, not end of data: it is
 	 * how a trailing field separator's following field (RFC 4180) and a lone
-	 * empty record are represented. End of data is signalled by a NULL buf. */
+	 * empty record are represented. End of data is signaled by a NULL buf. */
 
 	const bool quoted = (*buf == '"');
 	bool unquoted_has_quote = false;

@@ -9,10 +9,11 @@
 
 /** @defgroup wndfilter
  * @brief Windowed min/max filter by Kathleen Nichols (2012).
- * @details Tracks the minimum (or maximum) value of a data stream over a
- * fixed time window using three slots. Uses constant space and constant
- * time per update, yet almost always delivers the same result as an
- * implementation that retains all window data.
+ * @details Estimates the minimum (or maximum) value of a data stream over a
+ * fixed time window using three samples, constant space, and constant time per
+ * update. The estimate can differ from the exact window extremum because older
+ * samples are replaced by backups selected from later subwindows. Use a tracker
+ * that retains all relevant samples when exact window extrema are required.
  * @{ */
 
 /**
@@ -27,8 +28,9 @@ struct wndfilter_sample {
 
 /**
  * @brief State for the windowed min/max tracker.
- * @details s[0] holds the best value, s[1] the 2nd-best, s[2] the 3rd-best.
- * All three are within the current window.
+ * @details s[0] holds the current min/max estimate. s[1] and s[2] hold backup
+ * samples refreshed as subwindows age; they are not the second- and third-best
+ * samples in the window.
  * @note Caller-allocated, with no init function: zero-initialize the state or
  *   seed it with wndfilter_reset() before the first update. An update on an
  *   indeterminate state reads @c ready; should that land non-zero, the seeding
@@ -43,9 +45,9 @@ struct wndfilter {
 };
 
 /**
- * @brief Get the current tracked min/max value.
+ * @brief Get the current min/max estimate.
  * @param w Pointer to the tracker state.
- * @return The best value in the current window.
+ * @return The min/max estimate as of the latest reset or update.
  * @note Meaningful only after wndfilter_reset() or at least one update; on a
  *   zero-initialized state that has seen no measurement it returns 0.
  */
@@ -66,24 +68,24 @@ void wndfilter_reset(
 	struct wndfilter *restrict w, int_fast64_t t, int_fast64_t v);
 
 /**
- * @brief Update the tracker and return the running minimum.
+ * @brief Update the tracker and return the estimated window minimum.
  * @param w Pointer to the tracker state.
  * @param wnd Length of the tracking window (same units as t).
  * @param t Timestamp of the new measurement.
  * @param v The new measured value.
- * @return The minimum value in the current window.
+ * @return The estimated minimum value in the current window.
  */
 int_fast64_t wndfilter_update_min(
 	struct wndfilter *restrict w, int_fast64_t wnd, int_fast64_t t,
 	int_fast64_t v);
 
 /**
- * @brief Update the tracker and return the running maximum.
+ * @brief Update the tracker and return the estimated window maximum.
  * @param w Pointer to the tracker state.
  * @param wnd Length of the tracking window (same units as t).
  * @param t Timestamp of the new measurement.
  * @param v The new measured value.
- * @return The maximum value in the current window.
+ * @return The estimated maximum value in the current window.
  */
 int_fast64_t wndfilter_update_max(
 	struct wndfilter *restrict w, int_fast64_t wnd, int_fast64_t t,

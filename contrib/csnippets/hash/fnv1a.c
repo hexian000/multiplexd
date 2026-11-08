@@ -12,26 +12,12 @@
 uint_fast32_t
 fnv1a_32(const void *restrict ptr, const size_t len, const uint_fast32_t seed)
 {
-	/* start of buffer */
-	const unsigned char *bp = ptr;
-	/* beyond end of buffer */
-	const unsigned char *be = bp + len;
-	uint_fast32_t h = seed;
-
-	/* FNV-1a hash each octet in the buffer */
-	for (; bp < be; bp++) {
-		/* xor the bottom with the current octet */
-		h ^= (uint_fast32_t)*bp;
-
-		/* multiply by the 32-bit FNV magic prime 0x01000193, mod 2^32,
-		 * decomposed into shifts and adds (1 + 2 + 16 + 128 + 256 +
-		 * 2^24) so the compiler need not emit a general multiply */
-		h += (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24);
+	const unsigned char *buf = ptr;
+	unsigned long h = seed;
+	for (size_t i = 0; i < len; i++) {
+		h ^= buf[i] & 0xffu;
+		h *= 0x01000193ul;
 	}
-
-	/* Explicit truncation keeps this a true 32-bit FNV-1a value even
-	 * where uint_fast32_t is wider. UINT32_C is mandated by C11 even
-	 * where the optional uint32_t (and UINT32_MAX) is absent. */
 	return h & UINT32_C(0xffffffff);
 }
 
@@ -39,25 +25,11 @@ fnv1a_32(const void *restrict ptr, const size_t len, const uint_fast32_t seed)
 uint_fast64_t
 fnv1a_64(const void *restrict ptr, const size_t len, const uint_fast64_t seed)
 {
-	/* start of buffer */
-	const unsigned char *bp = ptr;
-	/* beyond end of buffer */
-	const unsigned char *be = bp + len;
-	uint_fast64_t h = seed;
-
-	/* FNV-1a hash each octet of the buffer */
-	for (; bp < be; bp++) {
-		/* xor the bottom with the current octet */
-		h ^= (uint_fast64_t)*bp;
-
-		/* multiply by the 64-bit FNV magic prime 0x100000001b3, mod
-		 * 2^64, decomposed into shifts and adds (1 + 2 + 16 + 32 + 128 +
-		 * 256 + 2^40) so the compiler need not emit a general multiply */
-		h += (h << 1) + (h << 4) + (h << 5) + (h << 7) + (h << 8) +
-		     (h << 40);
+	const unsigned char *buf = ptr;
+	unsigned long long h = seed;
+	for (size_t i = 0; i < len; i++) {
+		h ^= buf[i] & 0xffu;
+		h *= 0x100000001b3ull;
 	}
-
-	/* return our new hash value; explicit truncation keeps the result a
-	 * true 64-bit FNV-1a value even where uint_fast64_t is wider */
 	return h & UINT64_C(0xffffffffffffffff);
 }

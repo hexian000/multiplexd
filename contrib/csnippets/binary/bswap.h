@@ -44,9 +44,8 @@
 #endif /* defined(__GNUC__) && !defined(BINARY_INTSWAP_NO_TYPEOF) */
 #endif /* INTSWAP */
 
-/* Fallbacks use C11 uint_fast* types (may be wider than nominal), masked
- * with UINTN_C constants to stay conforming without exact-width types or
- * type punning. */
+/* The fallback shift operands have unsigned int rank or higher. Masks keep
+ * the reversed octets within the nominal width even on wider types. */
 
 /* On a toolchain that provides __builtin_bswapN the scalar fallbacks below are
  * shadowed by the builtin and never compiled, so nothing exercises them. A test
@@ -60,9 +59,9 @@
 #endif
 #endif /* __has_builtin */
 #ifndef BSWAP64
-static inline uint_fast64_t bswap64(uint_fast64_t x)
+static inline uint_fast64_t bswap64(const uint_fast64_t value)
 {
-	x &= UINT64_C(0xffffffffffffffff);
+	const unsigned long long x = value & UINT64_C(0xffffffffffffffff);
 	return ((x << 56u) | ((x & UINT64_C(0xff00)) << 40u) |
 		((x & UINT64_C(0xff0000)) << 24u) |
 		((x & UINT64_C(0xff000000)) << 8u) |
@@ -80,9 +79,9 @@ static inline uint_fast64_t bswap64(uint_fast64_t x)
 #endif
 #endif /* __has_builtin */
 #ifndef BSWAP32
-static inline uint_fast32_t bswap32(uint_fast32_t x)
+static inline uint_fast32_t bswap32(const uint_fast32_t value)
 {
-	x &= UINT32_C(0xffffffff);
+	const unsigned long x = value & UINT32_C(0xffffffff);
 	return ((x << 24u) | ((x & UINT32_C(0xff00)) << 8u) |
 		((x >> 8u) & UINT32_C(0xff00)) | (x >> 24u)) &
 	       UINT32_C(0xffffffff);
@@ -96,13 +95,14 @@ static inline uint_fast32_t bswap32(uint_fast32_t x)
 #endif
 #endif /* __has_builtin */
 #ifndef BSWAP16
-static inline uint_fast16_t bswap16(const uint_fast16_t x)
+static inline uint_fast16_t bswap16(const uint_fast16_t value)
 {
+	const unsigned int x = value;
 	return (uint_fast16_t)(((x << 8u) | ((x >> 8u) & UINT16_C(0xff))) &
 			       UINT16_C(0xffff));
 }
 
 #define BSWAP16 bswap16
-#endif
+#endif /* BSWAP16 */
 
 #endif /* BINARY_BSWAP_H */

@@ -317,7 +317,7 @@ int json_arr_next(
 
 /**
  * @defgroup json_codec
- * @brief Table-driven JSON (un)marshalling, driven by descriptor tables.
+ * @brief Table-driven JSON (un)marshaling, driven by descriptor tables.
  *
  * The tables are produced by scripts/gen_schema.py from a JSON Schema; the
  * generic interpreters below consume them so the generated code stays small.
