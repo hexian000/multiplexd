@@ -447,6 +447,16 @@ def _escape_keyword(ident: str) -> str:
     return ident + "_" if ident in _C_KEYWORDS else ident
 
 
+_C_FUNCTION_PREFIX = re.compile(
+    r"(?:is|to|str|mem|wcs|atomic_|cnd_|mtx_|thrd_|tss_)[a-z]")
+
+
+def _escape_function(ident: str) -> str:
+    """Keep generated functions out of C11's future library namespaces."""
+    # A trailing underscore cannot escape these prefix reservations (7.31).
+    return "x_" + ident if _C_FUNCTION_PREFIX.match(ident) else ident
+
+
 def _join_ident(*parts: str) -> str:
     """Join identifier segments with single '_' separators, never doubling.
 
@@ -601,7 +611,7 @@ def _canonicalize(node):
     unique representation so all downstream code always sees the same input.
     Normalizations applied recursively:
 
-    * ``properties`` dict — keys sorted alphabetically.
+    * ``properties`` / ``patternProperties`` dict — keys sorted alphabetically.
     * ``$defs`` / ``definitions`` dict — keys sorted alphabetically.
     * ``required`` array — sorted and deduplicated.
     * Subschemas — recursively canonicalized; instance data stays verbatim.
@@ -612,7 +622,8 @@ def _canonicalize(node):
         return node
     result = {}
     for k, v in node.items():
-        if k in ("properties", "$defs", "definitions", "dependentSchemas") \
+        if k in ("properties", "patternProperties", "$defs", "definitions",
+                 "dependentSchemas") \
                 and isinstance(v, dict):
             result[k] = {name: _canonicalize(child)
                          for name, child in sorted(v.items())}
@@ -666,8 +677,9 @@ def _keyword_value_error(key: str, value) -> "str | None":
 
 def _reject_malformed_keywords(node, path="") -> None:
     """Reject, at schema-processing time, a keyword value the JSON Schema
-    meta-schema forbids and no generated check could honor: an empty
-    ``enum``, a malformed ``required``, and a numeric keyword
+    meta-schema forbids and no generated check could honor: a malformed
+    ``properties`` / ``patternProperties`` map, ``enum`` or ``required``,
+    and a numeric keyword
     (_NUMBER_KEYWORDS, _COUNT_KEYWORDS) whose value is not a number of the
     kind the keyword takes.
 
@@ -675,11 +687,16 @@ def _reject_malformed_keywords(node, path="") -> None:
     keyword there, so both backends refuse exactly the same schemas before
     either reads a bound."""
     if isinstance(node, dict):
-        enum = node.get("enum")
-        if isinstance(enum, list) and not enum:
-            sys.exit(
-                f"error: {path or '<root>'}: enum must contain at least "
-                "one item (an empty enum is unsatisfiable)")
+        if "enum" in node:
+            enum = node["enum"]
+            if not isinstance(enum, list):
+                sys.exit(
+                    f"error: {path or '<root>'}: enum must be an array, "
+                    f"not the JSON {_json_type_name(enum)}")
+            if not enum:
+                sys.exit(
+                    f"error: {path or '<root>'}: enum must contain at least "
+                    "one item (an empty enum is unsatisfiable)")
         if "required" in node:
             required = node["required"]
             if not isinstance(required, list):
@@ -700,7 +717,11 @@ def _reject_malformed_keywords(node, path="") -> None:
             if why is not None:
                 sys.exit(f"error: {path or '<root>'}: {key} {why}")
         for key, value in node.items():
-            if key == "properties" and isinstance(value, dict):
+            if key in ("properties", "patternProperties"):
+                if not isinstance(value, dict):
+                    sys.exit(
+                        f"error: {path or '<root>'}: {key} must be an object, "
+                        f"not the JSON {_json_type_name(value)}")
                 for prop, child in value.items():
                     child_path = f"{path}.{prop}" if path else prop
                     _reject_malformed_keywords(child, child_path)
@@ -870,14 +891,15 @@ def _lookup_root(pfx: str, scope_name: str) -> str:
     helper's name, in which case _plan_identifiers moves the helpers to
     ``<pfx>_lookup_<scope>_2`` (see _IdentPlan).
 
-    ``_join_ident`` normalises the join: empty parts are dropped (so the
+    ``_join_ident`` normalizes the join: empty parts are dropped (so the
     default empty prefix yields ``lookup_<scope>``, not a reserved leading
     ``_``), and a part already ending in ``_`` -- a user prefix like ``ex_``
     or a keyword-escaped scope name like ``int_`` -- absorbs the separator
     instead of doubling it into an internal ``__`` (see to_c_ident).
+    A future-library function prefix is escaped after the complete join.
     """
     pfx = pfx.rstrip("_")
-    return _join_ident(pfx, "lookup", scope_name)
+    return _escape_function(_join_ident(pfx, "lookup", scope_name))
 
 
 def _make_gperf_input(lookup_name: str, helper_root: str, keys: list) -> str:
@@ -1182,7 +1204,7 @@ def _c_string_literal(s: str) -> tuple:
             # into a backslash, which escapes whatever follows, up to and
             # including the closing quote.  '\?' is a standard simple escape
             # sequence (C11 6.4.4.4) denoting one '?' byte, so no trigraph can
-            # form no matter what the neighbouring bytes are.
+            # form no matter what the neighboring bytes are.
             parts.append("\\?")
         elif 0x20 <= byte <= 0x7E:
             parts.append(chr(byte))
@@ -1267,7 +1289,8 @@ def _ext(scope_name: str, pfx: str) -> str:
     the identifier carries only a module+scope prefix (no verb).  The prefix
     is joined the way make_fn_name joins it -- with or without its trailing
     underscore (``ex`` or ``ex_``) a single separator results -- so one
-    ``--prefix`` spells the tags and the functions alike.
+    ``--prefix`` spells the tags and the functions alike, apart from the
+    function-only escape for a future-library prefix.
     """
     return _join_ident(pfx.rstrip("_"), scope_name)
 
@@ -1287,12 +1310,13 @@ def make_fn_name(verb: str, scope_name: str, pfx: str, suffix: str = "") -> str:
     wide.  ``_join_ident`` likewise absorbs the separator when the scope name
     itself ends in ``_`` (a keyword-escaped stem such as ``int_``), so the
     suffix join never doubles the underscore into an internal ``__``.
+    A future-library function prefix is escaped after the complete join.
     """
     pfx = pfx.rstrip("_")
     parts = [pfx, verb, scope_name]
     if suffix:
         parts.append(suffix)
-    return _join_ident(*parts)
+    return _escape_function(_join_ident(*parts))
 
 
 def _scope_of_child(parent_path: str, prop_key: str, schema_pfx: str) -> str:
@@ -1602,9 +1626,11 @@ def _plan_identifiers(
             fname_map = _make_field_map(keys, node)
             for key in keys:
                 fname = fname_map[key]
-                companion = _derived_member(
-                    _infer_c_type(node["properties"][key])["kind"], fname)
-                for member in (fname, companion, "has_" + fname if _PRESENCE else "json_defaults"):
+                kind = _infer_c_type(node["properties"][key])["kind"]
+                companion = _derived_member(kind, fname)
+                # A dynamic field emits only its raw-JSON member.
+                primary = None if kind == "dynamic" else fname
+                for member in (primary, companion, "has_" + fname if _PRESENCE else "json_defaults"):
                     if member is None:
                         continue
                     # Only the header guard is planned yet, and every helper
@@ -1732,7 +1758,7 @@ def _unmatchable_reason(v, kind: str, c_type: str) -> "str | None":
     a narrow field type is only inferred from an explicit minimum/maximum pair
     that fits it (_infer_c_type), so a value outside that range is outside the
     schema's own declared bounds too, which makes it a property of the schema
-    rather than an artefact of the type choice.  Kinds with no integer range
+    rather than an artifact of the type choice.  Kinds with no integer range
     (string, double, bool) are judged by JSON type alone.
     """
     if not _const_matches_kind(v, kind):
@@ -2655,8 +2681,8 @@ def _codec_wrappers(scopes, pfx, opts, plan):
     return lines
 
 
-def process(schema_path: Path, opts: argparse.Namespace) -> None:
-    print("processing " + str(schema_path))
+def _prepare(schema_path: Path, opts: argparse.Namespace):
+    """Validate and plan one schema before the batch writes any output."""
     with schema_path.open() as stream:
         schema = json.load(stream, parse_float=_JsonNumber)
     _reject_malformed_keywords(schema)
@@ -2680,6 +2706,40 @@ def process(schema_path: Path, opts: argparse.Namespace) -> None:
             plan.entries[scope] = plan.assign(_join_ident(ename, "entry"), lambda root: {"tag": [root]})
         plan.codec[scope] = {suffix: plan.table(_join_ident(ename, suffix)) for suffix in (
             "fields", "extra", "get", "put", "read", "release", "write")}
+    return schema_pfx, pfx, scopes, guard, plan
+
+
+def _public_identifiers(prepared, opts):
+    """Yield the names a generated header exposes in each C namespace."""
+    schema_pfx, pfx, scopes, guard, plan = prepared
+    yield "macro", guard
+    for member in sorted(plan.members):
+        yield "member", member
+    for scope, keys, node in scopes:
+        if opts.do_structs:
+            yield "tag", _ext(scope, pfx)
+            if not keys:
+                yield "tag", plan.entries[scope]
+        if opts.do_lookup and keys:
+            yield "tag", plan.enum_tag[scope]
+            yield "ordinary", _lookup_root(pfx, scope)
+            for const in _make_enum_const_map(keys, node, _ext(scope, pfx)).values():
+                yield "ordinary", const
+        if scope != scopes[0][0] and not opts.sub_schema:
+            continue
+        for verb, enabled in (("free", opts.do_structs),
+                              ("unmarshal", opts.do_unmarshal),
+                              ("marshal", opts.do_marshal)):
+            if enabled:
+                yield "ordinary", make_fn_name(verb, scope, pfx)
+                if verb != "free":
+                    yield "ordinary", make_fn_name(verb + "_ex", scope, pfx)
+
+
+def process(schema_path: Path, opts: argparse.Namespace, prepared=None) -> None:
+    print("processing " + str(schema_path))
+    schema_pfx, pfx, scopes, guard, plan = (
+        _prepare(schema_path, opts) if prepared is None else prepared)
     out = schema_path.parent / _out_stem(schema_path, opts)
     h_path, c_path = Path(str(out) + ".gen.h"), Path(str(out) + ".gen.c")
     banner = ["/** Auto-generated by scripts/gen_schema.py from " + schema_path.name + "; do not edit. */"]
@@ -2892,22 +2952,32 @@ def main():
     # build could compile code for the wrong schema.  A single input listed
     # twice targets its own files and is allowed.
     input_paths = {Path(arg).resolve() for arg in opts.schemas}
+    input_inodes = {}
+    for input_path in input_paths:
+        info = input_path.stat()
+        input_inodes[(info.st_dev, info.st_ino)] = input_path
     out_owner: dict = {}
     out_inodes: dict = {}
     for arg in opts.schemas:
         schema_path = Path(arg)
+        input_key = schema_path.resolve()
         out_stem = _out_stem(schema_path, opts)
         for suffix in (".gen.h", ".gen.c"):
             out_path = str(schema_path.parent / (out_stem + suffix))
             out_key = Path(out_path).resolve()
-            for input_path in input_paths:
-                if (out_key == input_path
-                        or (out_key.exists() and out_key.samefile(input_path))):
-                    sys.exit(
-                        f"error: output {out_path} overlaps input "
-                        f"{input_path}; "
-                        "choose a distinct --output-name")
-            owner = (schema_path.resolve(), suffix)
+            try:
+                info = out_key.stat()
+            except FileNotFoundError:
+                inode = None
+            else:
+                inode = (info.st_dev, info.st_ino)
+            input_path = (out_key if out_key in input_paths
+                          else input_inodes.get(inode))
+            if input_path is not None:
+                sys.exit(
+                    f"error: output {out_path} overlaps input "
+                    f"{input_path}; choose a distinct --output-name")
+            owner = (input_key, suffix)
             prev = out_owner.get(out_key)
             if prev is not None and prev != owner:
                 sys.exit(
@@ -2916,9 +2986,7 @@ def main():
                     "separate invocations with a distinct --output-name")
             out_owner[out_key] = owner
             # Resolving paths does not reveal hard links between outputs.
-            if out_key.exists():
-                info = out_key.stat()
-                inode = (info.st_dev, info.st_ino)
+            if inode is not None:
                 destination = (out_key, suffix)
                 prev_output = out_inodes.get(inode)
                 if prev_output is not None and prev_output != destination:
@@ -2927,11 +2995,39 @@ def main():
                         f"{prev_output[0]}; choose distinct output files")
                 out_inodes[inode] = destination
 
+    prepared_schemas = []
+    public_owner: dict = {}
     for arg in opts.schemas:
+        schema_path = Path(arg)
         try:
-            process(Path(arg), opts)
+            prepared = _prepare(schema_path, opts)
         except (ValueError, OverflowError) as error:
             sys.exit(f"error: {arg}: {error}")
+        out_stem = _out_stem(schema_path, opts)
+        # File aliases can read one input but generate separate output pairs.
+        output_base = schema_path.parent.resolve() / out_stem
+        for namespace, name in _public_identifiers(prepared, opts):
+            if namespace == "macro":
+                namespaces = ("macro", "ordinary", "tag", "member")
+            elif namespace == "member":
+                # Each struct has its own member namespace.
+                namespaces = ("macro",)
+            else:
+                namespaces = (namespace, "macro")
+            for other_namespace in namespaces:
+                prev = public_owner.get((other_namespace, name))
+                if prev is not None and prev[0] != output_base:
+                    sys.exit(f"error: {schema_path} and {prev[1]} both generate "
+                             f"public {namespace} name {name!r}; rename one input "
+                             "or use separate invocations with distinct --prefix values")
+            public_owner[(namespace, name)] = (output_base, schema_path)
+        prepared_schemas.append((schema_path, prepared))
+
+    for schema_path, prepared in prepared_schemas:
+        try:
+            process(schema_path, opts, prepared)
+        except (ValueError, OverflowError) as error:
+            sys.exit(f"error: {schema_path}: {error}")
 
 
 if __name__ == "__main__":
