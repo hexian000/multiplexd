@@ -22,7 +22,8 @@ function(get_git_version)
         return()
     endif()
     execute_process(
-        COMMAND "${GIT_EXECUTABLE}" tag --points-at HEAD
+        COMMAND "${GIT_EXECUTABLE}" for-each-ref --points-at=HEAD --sort=refname
+            --count=1 "--format=%(refname:strip=2)" refs/tags/
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         OUTPUT_VARIABLE GIT_VERSION
         OUTPUT_STRIP_TRAILING_WHITESPACE)
