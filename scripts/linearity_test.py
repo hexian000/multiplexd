@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """multiplexd throughput / CPU linearity benchmark.
 
-Writes the builtin TLS certificate pair (omitting TLS on a build without it),
+Writes the built-in TLS certificate pair (omitting TLS on a build without it),
 starts a server and client pair, then runs iperf3 bidirectional (``--bidir``)
 with a single stream (``-P 1``) at increasing bandwidth limits.  For each step
 the script records:
@@ -38,7 +38,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Union
 
-# Sibling script, same scripts/ directory: reuse its builtin RSA-4096 pair, as
+# Sibling script, same scripts/ directory: reuse its built-in RSA-4096 pair, as
 # bench.py does, since --gencerts exists only in OpenSSL builds.
 from smoke_test import BUILTIN_CERT_PEM, BUILTIN_KEY_PEM, build_has_tls
 
@@ -147,7 +147,7 @@ def wait_ready(what: str, probe: Callable[[float], bool],
 
 
 def write_builtin_certs(cert_dir: Path) -> None:
-    """Write the builtin pair as both peers' certificate and key.
+    """Write the built-in pair as both peers' certificate and key.
 
     All four files are rewritten on every run, so a partial or stale set left
     by an earlier run can never be picked up.
@@ -163,7 +163,7 @@ def write_builtin_certs(cert_dir: Path) -> None:
 # CPU measurement via /proc/<pid>/stat tick delta
 #
 # utime + stime are monotonic clock ticks.  Taking two snapshots separated
-# by a known wall-time interval gives the **average CPU utilisation** over
+# by a known wall-time interval gives the **average CPU utilization** over
 # that interval:
 #
 #     cpu% = 100 × (ticks2 − ticks1) / ((t2 − t1) × CLK_TCK)
@@ -377,8 +377,7 @@ class LinearityTest:
         self.binary = self.build_dir / "bin" / "multiplexd"
         self.output = Path(args.output).resolve()
         self.duration = int(args.duration)
-        self.bw_list = [b.strip()
-                        for b in args.bw_list.split(",") if b.strip()]
+        self.bw_list = args.bw_list
 
         self.work_dir = self.build_dir / "linearity_work"
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -615,74 +614,51 @@ class LinearityTest:
         lines.append("")
 
         # analysis
+        lines.append("## Analysis")
+        lines.append("")
         valid = [r for r in rows if isinstance(r['cpu_per_mbps'], float)]
         if len(valid) >= 2:
-            first_eff = valid[0]["cpu_per_mbps"]
-            last_eff = valid[-1]["cpu_per_mbps"]
-            ratio = last_eff / first_eff if first_eff > 0 else None
-            lines.append("## Analysis")
+            first, last = valid[0], valid[-1]
+            first_eff, last_eff = first["cpu_per_mbps"], last["cpu_per_mbps"]
+            if first_eff == last_eff:
+                change = "was equal"
+            elif first_eff < last_eff:
+                change = "increased"
+            else:
+                change = "decreased"
+            lines.append(
+                f"Comparing the first and last usable steps, **CPU/Mbps {change}** "
+                f"({first_eff:.3f} at {first['thr_mbps']:.1f} Mbps "
+                f"throughput and {last_eff:.3f} at {last['thr_mbps']:.1f} Mbps)."
+            )
+            if first_eff > 0:
+                lines.append(f"The last-to-first ratio was {last_eff / first_eff:.2f}×.")
+            else:
+                lines.append("The growth ratio is undefined because the first "
+                             "measurement is zero.")
             lines.append("")
-            if ratio is None:
-                conclusion = ("shows no increase" if last_eff == 0
-                              else "increased from a zero baseline")
-                lines.append(
-                    f"**CPU/Mbps {conclusion}** "
-                    f"(first={first_eff:.3f}, last={last_eff:.3f}).  "
-                    f"The growth ratio is undefined because the first "
-                    f"measurement is zero."
-                )
-            elif ratio < 2.0:
-                lines.append(
-                    f"**CPU/Mbps is roughly constant** "
-                    f"(first={first_eff:.3f}, last={last_eff:.3f}, "
-                    f"ratio={ratio:.2f}×).  "
-                    f"CPU usage scales linearly with throughput across the "
-                    f"bandwidth sweep."
-                )
-            elif ratio < 5.0:
-                lines.append(
-                    f"**CPU/Mbps shows moderate growth** "
-                    f"(first={first_eff:.3f}, last={last_eff:.3f}, "
-                    f"ratio={ratio:.2f}×).  "
-                    f"Each Mbps costs more CPU at higher throughput, but the "
-                    f"growth remains within acceptable bounds."
-                )
-            else:
-                lines.append(
-                    f"**CPU/Mbps grows super-linearly** "
-                    f"(first={first_eff:.3f}, last={last_eff:.3f}, "
-                    f"ratio={ratio:.2f}×).  "
-                    f"The CPU cost of each Mbps rises steeply at higher "
-                    f"throughput, which may need investigation."
-                )
 
-            # check for post-test CPU anomaly
-            high_after = [r for r in rows
-                          if r["srv_aft_pct"] > 15 or r["cli_aft_pct"] > 15]
-            if high_after:
-                lines.append("")
-                lines.append(
-                    "**⚠  Post-test CPU remains elevated** for some steps, "
-                    "which may indicate a busy-loop in the stream cleanup "
-                    "path (EV_IDLE / tombstone handling)."
-                )
+        if any(r["srv_aft_pct"] > 15 or r["cli_aft_pct"] > 15 for r in rows):
+            lines.append(
+                "**⚠  Post-test CPU remains elevated** for some steps, "
+                "which may indicate a busy-loop in the stream cleanup "
+                "path (EV_IDLE / tombstone handling)."
+            )
+            lines.append("")
 
-            max_final = max(final_srv, final_cli)
-            if max_final > 15:
-                lines.append("")
-                lines.append(
-                    f"**⚠  Final CPU after cleanup is "
-                    f"srv={final_srv:.1f}% / cli={final_cli:.1f}%** "
-                    f"(expected near-idle).  A persistent busy-loop may "
-                    f"still be present."
-                )
-            else:
-                lines.append("")
-                lines.append(
-                    f"**✓  Final CPU returned to "
-                    f"srv={final_srv:.1f}% / cli={final_cli:.1f}%** "
-                    f"after all tombstones expired."
-                )
+        if max(final_srv, final_cli) > 15:
+            lines.append(
+                f"**⚠  Final CPU after cleanup is "
+                f"srv={final_srv:.1f}% / cli={final_cli:.1f}%** "
+                f"(expected near-idle).  A persistent busy-loop may "
+                f"still be present."
+            )
+        else:
+            lines.append(
+                f"**✓  Final CPU returned to "
+                f"srv={final_srv:.1f}% / cli={final_cli:.1f}%** "
+                f"after all tombstones expired."
+            )
 
         lines.append("")
         return "\n".join(lines)
@@ -740,6 +716,13 @@ class LinearityTest:
 # cli
 # ---------------------------------------------------------------------------
 
+def bandwidth_steps(value: str) -> List[str]:
+    steps = [step.strip() for step in value.split(",") if step.strip()]
+    if not steps:
+        raise argparse.ArgumentTypeError("specify at least one bandwidth step")
+    return steps
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="multiplexd throughput / CPU linearity benchmark")
@@ -749,7 +732,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                    help="Markdown report path")
     p.add_argument("--duration", type=int, default=8,
                    help="iperf3 test duration per step (seconds)")
-    p.add_argument("--bw-list", default="10M,20M,50M,100M,200M,500M,1000M,2000M,3000M,0",
+    p.add_argument("--bw-list", type=bandwidth_steps,
+                   default="10M,20M,50M,100M,200M,500M,1000M,2000M,3000M,0",
                    help="comma-separated bandwidth limits (0=unlimited)")
     return p.parse_args(argv)
 

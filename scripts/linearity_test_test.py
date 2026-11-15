@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import errno
 import http.server
@@ -206,12 +205,11 @@ class LinearityTestCase(unittest.TestCase):
         self.test = self._make_test()
 
     def _make_test(self) -> linearity_test.LinearityTest:
-        args = argparse.Namespace(
-            build_dir=str(self.build_dir),
-            output=str(self.build_dir / "report.md"),
-            duration=1,
-            bw_list="0",
-        )
+        args = linearity_test.parse_args([
+            "--build-dir", str(self.build_dir),
+            "--output", str(self.build_dir / "report.md"),
+            "--duration", "1", "--bw-list", "0",
+        ])
         test = linearity_test.LinearityTest(args)
         test.binary.touch()
         # A partial certificate set, as an interrupted earlier run leaves.
@@ -484,39 +482,71 @@ class LinearityProbeTests(unittest.TestCase):
                 linearity_test.wait_ready("listener", lambda timeout: True, {}, 1.0)
 
 
+class LinearityArgumentTests(unittest.TestCase):
+    def test_empty_bandwidth_list_is_rejected(self) -> None:
+        for bw_list in ("", "   ", " , , "):
+            stderr = io.StringIO()
+            with self.subTest(bw_list=bw_list), contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as error:
+                    linearity_test.parse_args(["--bw-list", bw_list])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("at least one bandwidth step", stderr.getvalue())
+
+    def test_bandwidth_steps_keep_order_and_unlimited(self) -> None:
+        for value, expected in (("10M", ["10M"]), ("0", ["0"]),
+                                (" , 10M, 0,", ["10M", "0"])):
+            with self.subTest(value=value):
+                args = linearity_test.parse_args(["--bw-list", value])
+                self.assertEqual(args.bw_list, expected)
+        self.assertIn("0", linearity_test.parse_args([]).bw_list)
+
+
 class LinearityReportTests(LinearityTestCase):
+    @staticmethod
+    def _row(eff, after=0.0):
+        return {"bw": "10M", "thr_mbps": 1.0, "srv_dur_pct": 0.0,
+                "cli_dur_pct": 0.0, "srv_aft_pct": after, "cli_aft_pct": 0.0,
+                "net_cpu_pct": 0.0, "cpu_per_mbps": eff}
+
     def test_analysis_handles_zero_efficiency(self) -> None:
         for first_eff, last_eff, conclusion in (
-                (0.0, 0.0, "CPU/Mbps shows no increase"),
-                (0.0, 0.1, "CPU/Mbps increased from a zero baseline"),
-                (0.1, 0.0, "CPU/Mbps is roughly constant")):
+                (0.0, 0.0, "CPU/Mbps was equal"),
+                (0.0, 0.1, "CPU/Mbps increased"),
+                (0.1, 0.0, "CPU/Mbps decreased")):
             with self.subTest(first=first_eff, last=last_eff):
-                rows = [
-                    {"bw": bw, "thr_mbps": 1.0, "srv_dur_pct": 0.0,
-                     "cli_dur_pct": 0.0, "srv_aft_pct": 0.0,
-                     "cli_aft_pct": 0.0, "net_cpu_pct": 0.0,
-                     "cpu_per_mbps": eff}
-                    for bw, eff in (("10M", first_eff), ("0", last_eff))]
+                rows = [self._row(first_eff), self._row(last_eff)]
                 report = self.test.render_report(rows, 0.0, 0.0, 0.0, 0.0)
                 self.assertIn(conclusion, report)
-                self.assertNotIn("super-linearly", report)
-                self.assertNotIn("ratio=inf", report)
                 if first_eff == 0:
                     self.assertIn("growth ratio is undefined", report)
                 else:
-                    self.assertIn("ratio=0.00", report)
+                    self.assertIn("ratio was 0.00×", report)
+
+    def test_equal_endpoints_only_describe_the_first_and_last_steps(self) -> None:
+        rows = [self._row(eff) for eff in (None, 0.1, 3.0, 0.1, None)]
+        report = self.test.render_report(rows, 0.0, 0.0, 0.0, 0.0)
+        self.assertIn("first and last usable steps", report)
+        self.assertIn("CPU/Mbps was equal", report)
+        self.assertNotIn("roughly constant", report)
+
+    def test_single_step_checks_post_test_and_final_cpu_independently(self) -> None:
+        for eff in (0.1, None):
+            for after, final in ((100.0, 0.0), (0.0, 100.0)):
+                with self.subTest(eff=eff, after=after, final=final):
+                    report = self.test.render_report(
+                        [self._row(eff, after)], 0.0, 0.0, 0.0, final)
+                    self.assertEqual("Post-test CPU remains elevated" in report,
+                                     after > 15)
+                    self.assertEqual("Final CPU after cleanup is" in report,
+                                     final > 15)
+                    self.assertNotIn("first and last usable steps", report)
 
     def test_analysis_describes_throughput_not_stream_count(self) -> None:
         # Every step runs a single stream (-P 1) at a different -b, so the
         # verdict may only speak of throughput, never of streams.
         for last_eff in (0.15, 0.3, 1.0):
             with self.subTest(ratio=last_eff / 0.1):
-                rows = [
-                    {"bw": bw, "thr_mbps": 1.0, "srv_dur_pct": 0.0,
-                     "cli_dur_pct": 0.0, "srv_aft_pct": 0.0,
-                     "cli_aft_pct": 0.0, "net_cpu_pct": 0.0,
-                     "cpu_per_mbps": eff}
-                    for bw, eff in (("10M", 0.1), ("0", last_eff))]
+                rows = [self._row(0.1), self._row(last_eff)]
                 report = self.test.render_report(rows, 0.0, 0.0, 0.0, 0.0)
                 analysis = report.split("## Analysis", 1)[1]
                 self.assertIn("throughput", analysis)
