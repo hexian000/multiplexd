@@ -216,7 +216,7 @@ The public API exposes a simplified `enum mux_state` with five externally
 visible states (`ESTABLISHED`, `CONNECT`, `CLOSED`, `SUSPENDED`, `CLOSING`) via
 `mux_state()`, which collapses the internal `SESSION_INIT`/`SESSION_HANDSHAKE` →
 `CONNECT` and `SESSION_CLOSING`/`SESSION_CLOSE_WAIT` → `CLOSING`.
-`CLOSING` is deliberately not folded into either neighbour: consumers treat
+`CLOSING` is deliberately not folded into either neighbor: consumers treat
 `CLOSED` as redialable (`mux_attach_fd()` accepts it) and `ESTABLISHED` as
 usable, and a shutting-down session is neither. Folding it into `ESTABLISHED`
 would let `server_on_resume_lookup` pick a closing tunnel as a resume target,
@@ -346,7 +346,7 @@ sequenceDiagram
 | Session              | `w_coalesce`            | delayed ACK / grant / Nagle expiry                                                         | owns the shared per-stream delay list and deferred session ACK budget                                                                                                                |
 | Session              | `w_idle_timeout`        | client idle-close / lazy reconnect                                                         | feeds the upper-layer reconnect policy                                                                                                                                               |
 | Stream (socket mode) | `socket.w_io`           | local fd recv/send pump                                                                    | present only when a real local fd is attached                                                                                                                                        |
-| Stream (socket mode) | `socket.w_timeout`      | local send/connect stall detection                                                         | local-edge analogue of session send timeout                                                                                                                                          |
+| Stream (socket mode) | `socket.w_timeout`      | local send/connect stall detection                                                         | local-edge analog of session send timeout                                                                                                                                          |
 | Stream (direct mode) | `direct.w_io`           | synthesized `EV_READ` / `EV_WRITE`                                                         | user-visible readiness is derived from stream state rather than kernel fd readiness                                                                                                  |
 | Server               | `w_sighup`              | config reload trigger                                                                      | fires `server_reload()` synchronously on the server loop                                                                                                                             |
 | Server               | `w_sigint`, `w_sigterm` | graceful shutdown trigger                                                                  | sets `shutting_down` (which also refuses any further reload), stops listeners, dispatches `tunnel_shutdown()` to every tunnel and re-arms `w_maintenance` as the one-shot force-exit deadline                                   |
@@ -670,7 +670,7 @@ flowchart LR
 | ------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | `send_window`, `bytes_sent`     | cumulative peer grant vs cumulative payload sent                 | Send credit is tracked cumulatively; the implementation does not reason in per-frame grants. |
 | `queued_send_bytes`             | payload accepted from the local producer but not yet transmitted | Read credit subtracts queued bytes as well as transmitted bytes.                             |
-| `unacked_bytes`                 | in-flight payload associated with pending peer acknowledgement   | Coalescing and delayed-ACK logic cares about bytes already emitted, not just queue depth.    |
+| `unacked_bytes`                 | in-flight payload associated with pending peer acknowledgment   | Coalescing and delayed-ACK logic cares about bytes already emitted, not just queue depth.    |
 | `recv_window`, `buffered_bytes` | receive budget vs receive memory currently occupied              | Memory pressure scales grants without rewriting already-buffered data.                       |
 | `grant_sent`, `bytes_received`  | already-advertised receive credit vs cumulative bytes delivered  | The next grant is derived from the delta, not from current buffer occupancy alone.           |
 

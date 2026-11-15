@@ -52,6 +52,10 @@ struct handshake_ctx {
 	bool peer_lossymux : 1;
 	/* This node's identity announced in hello. */
 	char *identity;
+	/* Reloaded outbound claim, applied when sending a fresh ClientHello.
+	 * A pending NULL removes the extension. */
+	char *next_identity;
+	bool identity_changed : 1;
 	/* Identity received from the peer's hello. */
 	char *peer_identity;
 };
@@ -73,7 +77,6 @@ struct proto_hello {
 	/* Identity string claimed by the sender (NUL-terminated, max 255 chars) */
 	char identity[256];
 	bool has_session_id : 1;
-	bool has_resume_seq : 1;
 	/* extensions.reject_inbound (spec §5.2.3.1); default false */
 	bool reject_inbound : 1;
 	/* extensions.lossymux (spec §5.2.3.3); default false */
@@ -82,7 +85,10 @@ struct proto_hello {
 	bool has_identity : 1;
 };
 
-/* Build and enqueue a hello frame; include resume_seq when resuming. */
+/* Take ownership of the configured claim for fresh outbound handshakes. */
+void mux_handshake_set_next_identity(struct mux_session *ss, char *identity);
+
+/* Build and enqueue a hello frame; use the processed prefix when resuming, else 0. */
 bool mux_handshake_enqueue_hello(
 	struct mux_session *ss, int msgid, bool include_resume_seq);
 

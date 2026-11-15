@@ -420,7 +420,13 @@ void mux_sched_drain_lp(struct mux_session *ss)
 					WARNING, ss,
 					"SYN failed (OOM), aborting stream %" PRIuLEAST16,
 					s->id);
+				struct mux_session_guard guard;
+				session_guard_begin(ss, &guard);
 				mux_stream_abort_unopened(s);
+				if (!session_guard_end(&guard) ||
+				    ss->state != SESSION_ESTABLISHED) {
+					return;
+				}
 			}
 			/* SYN_SENT: data waits for SYN|ACK.  Keep batching
 			 * while the sendbuf tail is open for packing: a sent SYN

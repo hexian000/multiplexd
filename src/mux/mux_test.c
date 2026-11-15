@@ -675,7 +675,7 @@ stream_io_cb(struct ev_loop *loop, mux_stream_io *w, const int revents)
 			ts->recv_len += cap;
 		}
 
-		/* Echo server: reflect everything received so far, honouring send
+		/* Echo server: reflect everything received so far, honoring send
 		 * backpressure (EV_WRITE resumes a window-blocked backlog). */
 		if (ts->is_echo) {
 			test_stream_pump_echo(ts);
@@ -1002,7 +1002,7 @@ static int mux_test_proto_hello_build(
 			.str = msg->has_session_id ? id_b64 : NULL,
 			.len = msg->has_session_id ? SESSION_ID_B64 : 0,
 		},
-		.resume_seq = msg->has_resume_seq ? (unsigned)msg->resume_seq : 0,
+		.resume_seq = (unsigned)msg->resume_seq,
 		.extensions = {
 			.has_reject_inbound = true,
 			.has_lossymux = true,
@@ -4338,7 +4338,7 @@ T_DECLARE_CASE(test_shutdown_before_handshake_closes_synchronously)
 	T_EXPECT(!closed_expired);
 }
 
-/* CONNECT is synchronous: cancelling it can emit CLOSED and release the
+/* CONNECT is synchronous: canceling it can emit CLOSED and release the
  * session before mux_attach_fd returns. */
 struct connect_cancel_ctx {
 	struct mux_session *ss;
@@ -4771,7 +4771,6 @@ static bool raw_do_hello_ex(struct raw_fixture *fx, const bool lossymux)
 		.lossymux = lossymux,
 		.session_id = { 0 },
 		.has_session_id = true,
-		.has_resume_seq = true,
 		.resume_seq = 0,
 	};
 	const int n = mux_test_proto_hello_build(buf, sizeof(buf), &hello);
@@ -4788,7 +4787,7 @@ static bool raw_do_hello_ex(struct raw_fixture *fx, const bool lossymux)
 		return false;
 	}
 
-	/* The server enqueues the ServerHello before signalling ESTABLISHED;
+	/* The server enqueues the ServerHello before signaling ESTABLISHED;
 	 * drive the event loop until it is flushed to the socket. */
 	if (raw_wait_until(fx, 2.0, raw_pred_data_available, &fx->raw_fd) !=
 	    0) {
@@ -7101,7 +7100,7 @@ static int pred_both_closed(void *ptr)
 	return (fx->cli_closed && fx->srv_closed) ? 1 : 0;
 }
 
-/* Both sides must finish all data and acknowledgement work before a clean
+/* Both sides must finish all data and acknowledgment work before a clean
  * transport close can be expected. Empty transmit queues alone do not account
  * for frames already on the socket or deferred coalescing ticks. */
 static int pred_sessions_quiet(void *ptr)
@@ -7204,7 +7203,7 @@ T_DECLARE_SUBCASE(tls_session_lifecycle, const enum fixture_transport transport)
 		resume_ret == 0 &&
 		fixture_echo_roundtrip(&fx, payload, PAYLOAD_SMALL);
 
-	/* Put the server acknowledgement on the wire without a client read turn,
+	/* Put the server acknowledgment on the wire without a client read turn,
 	 * reproducing a coalescing tick racing the end of the echo. */
 	if (fx.srv->unacked.unreported > 0) {
 		mux_session_emit_ack(fx.srv);
@@ -7324,7 +7323,7 @@ T_DECLARE_CASE(test_resume_preserves_drain)
 	T_EXPECT(draining_before); /* mux_drain took effect */
 	T_EXPECT(srv_resumed); /* the server actually resumed */
 	T_EXPECT_EQ(srv_state, MUX_STATE_ESTABLISHED);
-	/* The drain must survive the resume, not be silently cancelled. */
+	/* The drain must survive the resume, not be silently canceled. */
 	T_EXPECT(draining_after);
 }
 
@@ -10858,6 +10857,108 @@ T_DECLARE_CASE(test_syn_oom_resets_direct_stream_and_counts_failed)
 	T_EXPECT_EQ(n_succeeded, (uint_least64_t)0);
 }
 
+struct failed_syn_probe {
+	struct ev_loop *loop;
+	struct mux_session *live;
+	int peer_fd;
+	struct xs_pool_ctx pool;
+	mux_stream_io io;
+	bool release;
+	bool reset_seen;
+};
+
+static void cleanup_failed_syn(void *data)
+{
+	struct failed_syn_probe *const probe = data;
+	if (probe->live != NULL) {
+		mux_close(probe->live);
+		probe->live = NULL;
+	}
+	if (probe->peer_fd != -1) {
+		(void)close(probe->peer_fd);
+		probe->peer_fd = -1;
+	}
+	if (probe->loop != NULL) {
+		ev_loop_destroy(probe->loop);
+		probe->loop = NULL;
+	}
+}
+
+static void cancel_session_on_failed_syn(
+	struct ev_loop *loop, mux_stream_io *w, const int revents)
+{
+	(void)loop;
+	struct failed_syn_probe *const probe = w->data;
+	if ((revents & EV_READ) == 0) {
+		return;
+	}
+	unsigned char byte;
+	size_t len = sizeof(byte);
+	probe->reset_seen = mux_stream_recv(w->stream, &byte, &len) != 0 &&
+			    errno == ECONNRESET;
+	if (probe->release) {
+		struct mux_session *const ss = probe->live;
+		probe->live = NULL;
+		mux_close(ss);
+	} else {
+		mux_shutdown(probe->live);
+	}
+}
+
+/* The failed-open notification is synchronous. Its application callback may
+ * shut down or release the owning session before the scheduler returns. */
+T_DECLARE_CASE(test_syn_oom_callback_cancels_session)
+{
+	for (int release = 0; release < 2; release++) {
+		static struct failed_syn_probe probe;
+		probe = (struct failed_syn_probe){
+			.release = release != 0,
+			.peer_fd = -1,
+		};
+		T_CLEANUP(cleanup_failed_syn, &probe);
+		probe.loop = ev_loop_new(EVFLAG_AUTO);
+		T_CHECK(probe.loop != NULL);
+		int fds[2];
+		T_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+		probe.peer_fd = fds[1];
+		probe.live = mux_new(
+			probe.loop,
+			&(struct mux_session_opts){
+				.fd = fds[0],
+				.id =
+					(const unsigned char[MUX_SESSION_ID_LEN]){
+						0 },
+				.conf = &mux_session_config_default,
+				.pool = xs_make_pool(&probe.pool),
+				.callbacks = &(struct mux_callbacks){ 0 },
+			});
+		T_CHECK(probe.live != NULL);
+		probe.live->state = SESSION_ESTABLISHED;
+		struct mux_stream *const stream = mux_stream_open(probe.live);
+		T_CHECK(stream != NULL);
+		mux_stream_io_init(
+			&probe.io, cancel_session_on_failed_syn, stream,
+			EV_READ | EV_WRITE);
+		probe.io.data = &probe;
+		T_CHECK(mux_stream_io_start(probe.loop, &probe.io));
+		probe.pool.fail = true;
+		mux_session_flush(probe.live);
+		T_EXPECT(probe.reset_seen);
+		T_EXPECT((probe.live == NULL) == (release != 0));
+		if (probe.live != NULL) {
+			T_EXPECT_EQ(
+				probe.live->state,
+				(enum session_state)SESSION_CLOSING);
+			T_EXPECT(probe.io.stream != NULL);
+			T_EXPECT(probe.io.stream->orphaned);
+		} else {
+			T_EXPECT(probe.io.stream == NULL);
+		}
+		cleanup_failed_syn(&probe);
+		T_EXPECT_EQ(probe.pool.alloc_calls, probe.pool.free_calls);
+	}
+}
+
 /* The socket-mode side of the same failed open: the local client must see the
  * connection reset, not a clean EOF for a connection that never opened. */
 T_DECLARE_CASE(test_syn_oom_resets_attached_socket)
@@ -11513,6 +11614,7 @@ T_DECLARE_CASE(test_mux_stream_io_modify_delivers_ready_conditions)
 
 	struct mux_stream s = {
 		.state = STREAM_ESTABLISHED,
+		.socket.w_io.fd = -1,
 		.session = &ss,
 		.send_window = 64, /* stream_read_credit_avail() > 0 */
 	};
@@ -11521,9 +11623,11 @@ T_DECLARE_CASE(test_mux_stream_io_modify_delivers_ready_conditions)
 
 	mux_stream_io watcher;
 	mux_stream_io_init(&watcher, mux_api_cb, &s, EV_NONE);
-	watcher.loop = loop;
-	s.direct.w_io = &watcher;
-	s.is_direct = true;
+	mux_stream_io_modify(loop, &watcher, EV_WRITE);
+	const int before_start = ev_clear_pending(loop, &watcher);
+	T_CHECK(mux_stream_io_start(loop, &watcher));
+	const int on_start = ev_clear_pending(loop, &watcher);
+	mux_stream_io_modify(loop, &watcher, EV_NONE);
 
 	/* Adding EV_WRITE to an established stream with send credit delivers an
 	 * immediate EV_WRITE; EV_READ is not ready (empty recvbuf, ESTABLISHED). */
@@ -11572,14 +11676,6 @@ T_DECLARE_CASE(test_mux_stream_io_modify_delivers_ready_conditions)
 	const int cleared_no_credit = ev_clear_pending(loop, &watcher);
 	s.send_window = saved_send_window;
 
-	/* A detached watcher (w->stream == NULL) delivers nothing. */
-	watcher.events = EV_NONE;
-	watcher.stream = NULL;
-	ev_clear_pending(loop, &watcher);
-	mux_stream_io_modify(loop, &watcher, EV_READ | EV_WRITE);
-	const int cleared_detached = ev_clear_pending(loop, &watcher);
-	watcher.stream = &s;
-
 	/* A received RST makes EV_READ immediately ready when it is re-added. */
 	watcher.events = EV_NONE;
 	s.rst_received = true;
@@ -11588,10 +11684,16 @@ T_DECLARE_CASE(test_mux_stream_io_modify_delivers_ready_conditions)
 	fed = ev_clear_pending(loop, &watcher);
 	const bool read_ready_rst = (fed & EV_READ) != 0;
 
+	mux_stream_io_stop(loop, &watcher);
+	mux_stream_io_modify(loop, &watcher, EV_READ | EV_WRITE);
+	const int cleared_detached = ev_clear_pending(loop, &watcher);
+
 	/* Clean up before the asserts so a failing check can't leak. */
 	bytebuf_free(s.recvbuf);
 	ev_loop_destroy(loop);
 
+	T_EXPECT_EQ(before_start, 0);
+	T_EXPECT_EQ(on_start, EV_WRITE);
 	T_EXPECT(write_ready);
 	T_EXPECT(read_not_ready);
 	T_EXPECT_EQ(cleared_no_newbits, 0);
@@ -11614,6 +11716,7 @@ T_DECLARE_CASE(test_mux_stream_io_modify_removed_bit_clears_pending)
 
 	struct mux_stream s = {
 		.state = STREAM_ESTABLISHED,
+		.socket.w_io.fd = -1,
 		.session = &ss,
 		.send_window = 64,
 	};
@@ -11622,9 +11725,7 @@ T_DECLARE_CASE(test_mux_stream_io_modify_removed_bit_clears_pending)
 
 	mux_stream_io watcher;
 	mux_stream_io_init(&watcher, mux_api_cb, &s, EV_READ | EV_WRITE);
-	watcher.loop = loop;
-	s.direct.w_io = &watcher;
-	s.is_direct = true;
+	T_CHECK(mux_stream_io_start(loop, &watcher));
 
 	/* Stage a pending EV_WRITE (as the mux layer's ev_feed_event would), then
 	 * drop EV_WRITE from the watched set: the stale pending must be dropped. */
@@ -11638,6 +11739,7 @@ T_DECLARE_CASE(test_mux_stream_io_modify_removed_bit_clears_pending)
 	mux_stream_io_modify(loop, &watcher, EV_READ);
 	const int kept_read = ev_clear_pending(loop, &watcher);
 
+	mux_stream_io_stop(loop, &watcher);
 	bytebuf_free(s.recvbuf);
 	ev_loop_destroy(loop);
 
@@ -12073,6 +12175,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_session_discard_keeps_blocked_inflight_head),
 	T_CASE(test_session_discard_drops_blocked_head_without_tls),
 	T_CASE(test_sched_ctrl_oom_retries_fin_on_coalesce_tick),
+	T_CASE(test_syn_oom_callback_cancels_session),
 	T_CASE(test_syn_oom_resets_direct_stream_and_counts_failed),
 	T_CASE(test_syn_oom_resets_attached_socket),
 	T_CASE(test_session_ack_covers_partially_written_entry),

@@ -187,6 +187,9 @@ void mux_stream_io_modify(
 	const int removed = w->events & ~events;
 	const int added = events & ~w->events;
 	w->events = events;
+	if (!ev_is_active(w)) {
+		return;
+	}
 	/* A pending fed event for a bit the caller just removed must not fire
 	 * (mirrors libev's ev_io_modify clearing pending): drop the pending event
 	 * and re-feed only the bits still wanted. */
@@ -202,9 +205,6 @@ void mux_stream_io_modify(
 	}
 	/* Deliver any conditions that are already satisfied for the new events. */
 	struct mux_stream *const s = w->stream;
-	if (s == NULL) {
-		return;
-	}
 	int ready = 0;
 	if ((added & EV_READ) && stream_direct_read_ready(s)) {
 		ready |= EV_READ;

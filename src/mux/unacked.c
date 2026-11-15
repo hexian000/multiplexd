@@ -384,9 +384,10 @@ mux_unacked_ack_trim(struct mux_session *restrict ss, const uint_fast32_t count)
 			f->unacked_count -= remaining;
 			remaining = 0;
 		} else {
-			/* Full pop: account remaining bytes for this entry. */
-			const size_t bytes = frame_payload_bytes_from(
-				f, &offset, f->unacked_count);
+			/* Each remaining logical frame contributes one header. */
+			const size_t bytes =
+				f->len - offset -
+				f->unacked_count * MUX_FRAME_HEADER_SIZE;
 			ss->unacked.bytes -= bytes;
 			trimmed_bytes += bytes;
 			ss->unacked.partial_offset = 0;

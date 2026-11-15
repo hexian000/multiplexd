@@ -401,12 +401,6 @@ bool mux_bytebuf_reserve(
 	return true;
 }
 
-struct mux_frame_ring *mux_frame_ring_new(size_t cap)
-{
-	(void)cap;
-	return NULL;
-}
-
 struct mux_frame_ring *mux_frame_ring_grow(struct mux_frame_ring *r)
 {
 	return r;
@@ -748,7 +742,7 @@ T_DECLARE_CASE(test_session_flush_inline_when_pipe_clear)
 /* mux_session_on_send: the lifecycle drain is resumed unconditionally (mux_sched_schedule
  * self-guards on an occupied sendbuf), even with an empty lp queue. */
 
-/* Regression for the centralised guard: mux_session_on_send must call mux_sched_schedule on
+/* Regression for the centralized guard: mux_session_on_send must call mux_sched_schedule on
  * every drain, not only when lp_head is non-NULL and the sendbuf cleared.  With
  * an empty session (no residue, lp_head == NULL) the call must still happen. */
 T_DECLARE_CASE(test_send_cb_resumes_lifecycle_drain_unconditionally)

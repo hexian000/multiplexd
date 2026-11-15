@@ -10,7 +10,6 @@
 #include "frame.h"
 #include "mux.h"
 #include "session.h"
-#include "unacked.c"
 
 #include "utils/slog.h"
 #include "utils/testing.h"
@@ -20,6 +19,19 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+static size_t header_reads;
+
+static void count_read_header(
+	const unsigned char *restrict buf, struct mux_header *restrict header)
+{
+	header_reads++;
+	mux_read_header(buf, header);
+}
+
+#define mux_read_header count_read_header
+#include "unacked.c"
+#undef mux_read_header
 
 static size_t fail_ring_alloc_size;
 #if defined(MUX_TEST_WRAP_MALLOC)
@@ -137,7 +149,7 @@ static void uf_cleanup(void *data)
 
 /* Build a frame holding @p n concatenated headers with the given payload
  * lengths, all on @p stream_id with the given protocol @p version.  Payload
- * bytes are left uninitialised: only the header length fields are parsed. */
+ * bytes are left uninitialized: only the header length fields are parsed. */
 static struct mux_frame *make_frame(
 	struct unacked_fixture *restrict fx, const uint_least8_t version,
 	const uint_least16_t stream_id, const uint_least16_t *restrict lengths,
@@ -910,9 +922,11 @@ T_DECLARE_CASE(test_ack_trim_partial_then_complete)
 	T_EXPECT_EQ(fx.ss.unacked.bytes, (size_t)600);
 	T_EXPECT(mux_frame_ring_size(fx.ss.unacked.ring) == 1);
 
-	/* Partial: ack the first of the three sub-frames. */
+	/* Partial: read the first header to locate the next sub-frame. */
+	header_reads = 0;
 	struct unacked_ack_result r = mux_unacked_ack_trim(&fx.ss, 1);
 	T_EXPECT(r.ok);
+	T_EXPECT_EQ(header_reads, (size_t)1);
 	T_EXPECT_EQ(r.trimmed_bytes, (size_t)100);
 	T_EXPECT_EQ(fx.ss.unacked.frames, (size_t)2);
 	T_EXPECT_EQ(fx.ss.unacked.bytes, (size_t)500);
@@ -922,9 +936,11 @@ T_DECLARE_CASE(test_ack_trim_partial_then_complete)
 	/* The entry is still in the ring, partially consumed. */
 	T_EXPECT(mux_frame_ring_size(fx.ss.unacked.ring) == 1);
 
-	/* Complete: ack the remaining two sub-frames, resuming from the offset. */
+	/* A full pop accounts for the remainder without reading its headers. */
+	header_reads = 0;
 	r = mux_unacked_ack_trim(&fx.ss, 2);
 	T_EXPECT(r.ok);
+	T_EXPECT_EQ(header_reads, (size_t)0);
 	T_EXPECT_EQ(r.trimmed_bytes, (size_t)500); /* 200 + 300 */
 	T_EXPECT_EQ(fx.ss.unacked.frames, (size_t)0);
 	T_EXPECT_EQ(fx.ss.unacked.bytes, (size_t)0);

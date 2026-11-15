@@ -232,6 +232,19 @@ stream_report_established(struct mux_session *ss, struct mux_stream *s)
 		(union mux_event_data){ .stream_established.ns = latency });
 }
 
+/* Clear the Nagle gate before the window update wakes writers. A credit
+ * overflow can close the last stream in a drain and discard the recvbuf. */
+static bool apply_ack_credit(
+	struct mux_session *ss, struct mux_stream *s,
+	const uint_fast16_t credit)
+{
+	s->unacked_bytes = 0;
+	struct mux_session_guard guard;
+	session_guard_begin(ss, &guard);
+	mux_stream_recv_window(s, credit);
+	return session_guard_end(&guard) && !session_streams_freed(ss);
+}
+
 static void dispatch_by_stream(
 	struct mux_session *ss, struct mux_stream *s,
 	const struct mux_header *restrict hdr)
@@ -324,28 +337,6 @@ static void dispatch_by_stream(
 		return;
 	}
 
-	/* ACK-only: clear Nagle unacked bytes and grant receive-window credit.
-	 * SYN|ACK carries its own window update in the SYN branch below. */
-	if ((flags & MUX_FLAG_ACK) && !(flags & MUX_FLAG_SYN)) {
-		s->unacked_bytes = 0;
-		struct mux_session_guard guard;
-		session_guard_begin(ss, &guard);
-		mux_stream_recv_window(s, hdr->extra);
-		if (!session_guard_end(&guard)) {
-			return;
-		}
-		/* mux_stream_recv_window() may mux_stream_abort on a spec §6.6 excessive-
-		 * credit overflow; on the last active stream of a draining session
-		 * that cascades into mux_sched_free_streams() (frees s) +
-		 * mux_wire_discard_buffers() (resets this recvbuf). The PUSH copy, FIN
-		 * handling, and consume further down would then touch the freed
-		 * stream or the reset ring, and the post-copy guard below runs too
-		 * late to cover this earlier free -- so stop once the free shows. */
-		if (session_streams_freed(ss)) {
-			return;
-		}
-	}
-
 	/* SYN|ACK completes establishment.  A retransmit on resume may arrive
 	 * in any state validate_flags_by_stream() lets a SYN|ACK through past
 	 * SYN_SENT; consume idempotently. */
@@ -364,21 +355,7 @@ static void dispatch_by_stream(
 			" queued=%" PRIuLEAST32 " unacked=%" PRIuLEAST32,
 			stream_id, hdr->extra, s->queued_send_bytes,
 			s->unacked_bytes);
-		/* Clear unacked bytes before mux_stream_recv_window so its watcher
-		 * update and wakeup see the unlocked Nagle state. */
-		s->unacked_bytes = 0;
-		struct mux_session_guard guard;
-		session_guard_begin(ss, &guard);
-		mux_stream_recv_window(s, hdr->extra);
-		if (!session_guard_end(&guard)) {
-			return;
-		}
-		/* Defense-in-depth, mirroring the ACK-only guard above: a SYN|ACK
-		 * grant on the initial send window cannot overflow §6.6 today (a
-		 * SYN_SENT stream has been granted no prior credit), but keep every
-		 * free-capable mux_stream_recv_window() call uniformly guarded so the
-		 * drain-cascade invariant cannot silently drift. */
-		if (session_streams_freed(ss)) {
+		if (!apply_ack_credit(ss, s, hdr->extra)) {
 			return;
 		}
 		/* Dividing send_window by MUX_WINDOW_UNIT recovers the peer
@@ -390,6 +367,7 @@ static void dispatch_by_stream(
 				ss,
 				mux_estimator_tx_window_size(&ss->estimator));
 		}
+		struct mux_session_guard guard;
 		session_guard_begin(ss, &guard);
 		stream_report_established(ss, s);
 		if (!session_guard_end(&guard)) {
@@ -405,11 +383,10 @@ static void dispatch_by_stream(
 		return;
 	}
 
-	/* ACK (incl. ACK|FIN): Extra is a credit grant, not a status code;
-	 * mux_stream_recv_window was already called in the ACK-only block.  send_window
-	 * is cumulative granted credit, not the peer's window, so do not derive
-	 * peer_stream_window from ACK increments.  mux_stream_recv_window already emits
-	 * the "peer ACK restored send credit" DEBUG log on the same condition. */
+	/* Ordinary ACKs add credit without changing the peer's initial window. */
+	if ((flags & MUX_FLAG_ACK) && !apply_ack_credit(ss, s, hdr->extra)) {
+		return;
+	}
 
 	if (LIKELY((flags & MUX_FLAG_PUSH) && hdr->length > 0)) {
 		/* s is freed once delivery reports false: no mux_stream_recv_fin. */

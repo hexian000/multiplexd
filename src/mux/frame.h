@@ -109,7 +109,7 @@
  * ramping (STARTUP phase) (100 ms): faster probing converges the window. */
 #define MUX_PING_STARTUP_INTERVAL_NS (INT64_C(100000000))
 
-/* Minimum nanoseconds between honouring consecutive inbound PINGs (50 ms);
+/* Minimum nanoseconds between honoring consecutive inbound PINGs (50 ms);
  * kept below the startup probe interval so a peer's PINGs are always answered. */
 #define MUX_PONG_RATE_LIMIT_NS (INT64_C(50000000))
 
@@ -421,7 +421,7 @@ struct mux_frame_ring {
  * modulo. Returns NULL on OOM. */
 struct mux_frame_ring *mux_frame_ring_new(size_t cap);
 
-/* Grow capacity 2× (or to MUX_FRAME_RING_MIN on first alloc) and linearise.
+/* Grow capacity 2× (or to MUX_FRAME_RING_MIN on first alloc) and linearize.
  * Returns new ring pointer on success; returns NULL on OOM (old ring intact). */
 struct mux_frame_ring *mux_frame_ring_grow(struct mux_frame_ring *r);
 
@@ -449,14 +449,7 @@ static inline bool mux_frame_ring_push(
 	struct mux_frame_ring **restrict rp, struct mux_frame *restrict frame)
 {
 	struct mux_frame_ring *r = *rp;
-	if (r == NULL) {
-		r = mux_frame_ring_new(MUX_FRAME_RING_MIN);
-		if (r == NULL) {
-			return false;
-		}
-		*rp = r;
-	}
-	if (r->count >= r->capacity) {
+	if (r == NULL || r->count >= r->capacity) {
 		r = mux_frame_ring_grow(r);
 		if (r == NULL) {
 			return false;

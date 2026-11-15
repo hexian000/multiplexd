@@ -693,6 +693,7 @@ static void session_cleanup(struct mux_session *restrict ss)
 static void handshake_cleanup(struct mux_session *restrict ss)
 {
 	free(ss->handshake.identity);
+	free(ss->handshake.next_identity);
 	free(ss->handshake.peer_identity);
 }
 
@@ -746,7 +747,7 @@ session_apply_kernel_send_timeout(struct mux_session *restrict ss, const int fd)
 
 /* Reset the per-transport deadlines for a transport about to be installed on
  * fd.  w_connect_timeout doubles as the one-shot resume and graceful-close
- * deadlines (mux_session_suspend, mux_session_initiate_shutdown), both of
+ * deadlines (mux_session_suspend, mux_session_set_state), both of
  * which leave repeat at 0.0, and ev_timer_again arms nothing for an inactive
  * timer with repeat 0.0 -- so stop it and restore the connect deadline for the
  * caller's ev_timer_again.  w_send_timeout.repeat may likewise hold a previous
@@ -836,7 +837,7 @@ void mux_session_set_config(
 	 * deadline (conf.connect_timeout), the SUSPENDED resume-deadline
 	 * (conf.resume_timeout, one-shot armed in mux_session_suspend), and the
 	 * CLOSING/CLOSE_WAIT graceful-close deadline (one-shot armed in
-	 * mux_session_initiate_shutdown). Re-arming it here in any of those repurposed
+	 * mux_session_set_state). Re-arming it here in any of those repurposed
 	 * states would clobber the running timer: during SUSPENDED it restarts the
 	 * resume deadline with connect_timeout -- or, if that is 0, cancels it,
 	 * wedging the session suspended forever; during a graceful close
@@ -846,7 +847,7 @@ void mux_session_set_config(
 	 * session stuck in CLOSING/CLOSE_WAIT and never freed. Skip those states;
 	 * ss->conf was already updated above, so w_connect_timeout is re-armed from
 	 * the reloaded value when it is next needed (mux_session_attach_fd on resume,
-	 * mux_session_initiate_shutdown on close). */
+	 * mux_session_set_state on close). */
 	if (ss->state != SESSION_SUSPENDED && ss->state != SESSION_CLOSING &&
 	    ss->state != SESSION_CLOSE_WAIT) {
 		const double connect_timeout = (double)conf->connect_timeout;
@@ -878,8 +879,7 @@ void mux_session_set_config(
 void mux_session_start(struct mux_session *ss)
 {
 	if (ss->w_socket.fd == -1) {
-		/* Client session without transport; caller must supply a
-		 * connected fd via mux_attach_fd() before I/O begins. */
+		/* The client starts I/O by calling mux_attach_fd(). */
 		return;
 	}
 	MUX_LOG(VERBOSE, ss, "starting");
@@ -999,7 +999,6 @@ void mux_session_initiate_shutdown(struct mux_session *ss)
 
 	/* Stop all timers and the lifecycle drain; keep the socket watcher so the
 	 * close frames still flush via EV_WRITE. */
-	struct ev_loop *const restrict loop = ss->loop;
 	session_stop_timers(ss);
 	session_reset_stream_window_floor(ss);
 
@@ -1017,16 +1016,6 @@ void mux_session_initiate_shutdown(struct mux_session *ss)
 	mux_session_set_state(ss, SESSION_CLOSING);
 	if (!session_guard_end(&guard) || ss->state != SESSION_CLOSING) {
 		return;
-	}
-	/* connect_timeout == 0 means disabled (schema-legal, conf_check() no
-	 * longer clamps it up); this is a one-shot at-delay arm, not
-	 * ev_timer_again, so an unconditional arm with at=0 would fire
-	 * immediately instead of never -- skip arming entirely instead. */
-	if (ss->conf.connect_timeout > 0) {
-		ev_timer_set(
-			&ss->w_connect_timeout,
-			(double)ss->conf.connect_timeout, 0.0);
-		ev_timer_start(loop, &ss->w_connect_timeout);
 	}
 	ss->wire.tx_pending = true;
 	/* Synchronous arm: this may be called outside the loop, so EV_WRITE
@@ -1212,6 +1201,19 @@ void mux_session_set_state(struct mux_session *ss, enum session_state newstate)
 
 	if (oldstate == SESSION_ESTABLISHED) {
 		session_stop_timers(ss);
+	}
+	/* Both local shutdown and a terminal peer close need the same one-shot
+	 * deadline, installed after stopping the established timers and before
+	 * lifecycle callbacks can reset or release the session. Zero disables it. */
+	if (newstate == SESSION_CLOSING && ss->conf.connect_timeout > 0) {
+		ev_timer_stop(ss->loop, &ss->w_connect_timeout);
+		ev_timer_set(
+			&ss->w_connect_timeout,
+			(double)ss->conf.connect_timeout, 0.0);
+		ev_timer_start(ss->loop, &ss->w_connect_timeout);
+	}
+
+	if (oldstate == SESSION_ESTABLISHED) {
 		mux_estimator_suspend(ss);
 		session_reset_stream_window_floor(ss);
 		COUNTER_ADD(ss->cnt.session.num_session_disconnected, 1);
@@ -1286,7 +1288,7 @@ void mux_session_reset(struct mux_session *ss)
 	if (ss->accepted) {
 		return;
 	}
-	/* Reset peer_addr so the next establishment is recognised as first. */
+	/* Reset peer_addr so the next establishment is recognized as first. */
 	memset(&ss->peer_addr, 0, sizeof(ss->peer_addr));
 	ss->num_halfopen = 0;
 	/* A full reset destroys streams and the unacked ring, so there is

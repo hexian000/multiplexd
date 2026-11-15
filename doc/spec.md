@@ -145,7 +145,7 @@ as a keepalive subtype per Section 2.4.4, and, while the `lossymux` extension
 is active, the stream-0 DATAGRAM and FLOW-CLOSE frames, whose Extra field
 carries a flow identifier (Section 5.2.3.3).
 
-#### 2.4.3.  Session Acknowledgement Encoding (Stream 0 + ACK)
+#### 2.4.3.  Session Acknowledgment Encoding (Stream 0 + ACK)
 
 When Stream ID is 0 and ACK is set, Extra carries a session-level frame
 increment: the number of non-stream-0 frames the sender has processed since
@@ -218,7 +218,7 @@ octets present in the frame.
 
 The ACK flag name is modeled on TCP convention: like TCP's ACK, it advertises
 available receive capacity, but unlike TCP it carries no delivery
-acknowledgement.  When ACK is set, Extra carries a credit grant that the
+acknowledgment.  When ACK is set, Extra carries a credit grant that the
 receiver MUST add to its accumulated send credit (see Section 6).  When a
 credit grant is pending, the sender SHOULD set ACK on the next outbound frame
 for that stream, thereby conveying the grant without a separate round-trip.
@@ -251,7 +251,7 @@ Flag bits 0x20, 0x40, and 0x80 are reserved for future extensions.
 Stream IDs are 16-bit unsigned integers subject to the following rules:
 
 -  Stream 0 is reserved for session-level control.  Frames addressed to stream 0
-   with the ACK flag set carry session acknowledgements (Section 5.7).
+   with the ACK flag set carry session acknowledgments (Section 5.7).
    Stream-0 frames with Flags = 0x00 serve as keepalive probes or RTT probes
    (Section 5.3).  While the `lossymux` extension is active, stream-0 frames
    with Flags = PUSH or Flags = FIN carry datagrams (Section 5.2.3.3).  All
@@ -444,7 +444,7 @@ for it as follows, rather than treating them as frames for an unknown stream:
 -  An inbound RST MUST be silently discarded.
 
 -  A zero-length ACK or ACK|FIN frame MAY be silently discarded as a
-   routine acknowledgement trailing the graceful close.
+   routine acknowledgment trailing the graceful close.
 
 -  Any other frame MAY be answered with a single RST (status
    PROTOCOL_ERROR).  After sending one such RST, the receiver MUST suppress
@@ -854,14 +854,14 @@ session is torn down immediately.
 
 Any streams that are still open when the session closes are abruptly terminated.
 
-### 5.7.  Session Acknowledgement
+### 5.7.  Session Acknowledgment
 
 To enable session resumption (Section 5.8), each endpoint retains every
 non-stream-0 frame it sends in an ordered unacknowledged-transmit list
 (unacked list) until the peer confirms the frame has been processed.  Because
 these frames must be held in memory for potential retransmission on resume, the
-unacked list is a bounded resource; when the configured cap is reached the
-endpoint stalls data-frame transmission, introducing session-level backpressure
+unacked list needs local resource controls; the endpoint can stall data-frame
+transmission as retained data grows, introducing session-level backpressure
 (Section 5.7.2, Section 6.2).  Each endpoint also periodically acknowledges
 the frames it has processed from the peer to allow the peer to trim its own
 unacked list.
@@ -905,13 +905,13 @@ transmission order.  On session teardown without resumption, the endpoint MUST
 discard the list.
 
 Because every unacked frame must be held in memory for potential retransmission
-on resume, an implementation SHOULD configure an *unacked list cap*: a positive
-integer upper bound on the unacked list length.  The cap is a local
-configuration parameter that is never transmitted to the peer; the two
-endpoints MAY be configured with different values, and such a difference MUST
-NOT be treated as a protocol error.  When the unacked list length reaches the
-cap, the send-stall gate (Section 6.2) closes, halting data-frame transmission
-until the peer sends session ACKs that trim the list below the cap.
+on resume, an implementation SHOULD bound retained resources.  The send-stall
+threshold and its accounting units are local configuration choices, independent
+of any allocation budget, and are never transmitted to the peer; the two
+endpoints MAY use different choices, and such a difference MUST NOT be treated
+as a protocol error.  When the send-stall threshold is reached, the gate
+(Section 6.2) closes, halting data-frame transmission until the peer sends
+session ACKs that reduce retained data below the threshold.
 
 #### 5.7.3.  Sending Session ACKs
 
@@ -1095,10 +1095,9 @@ backpressure is called the *send-stall gate*, and the gate is said to be
 
 The threshold at which the gate engages, and the bookkeeping that drives it, are
 local and unobservable to the peer — a stalled sender is indistinguishable from
-one with no data to send — so they are not specified here; the unacked-list cap
-is a local parameter (Section 5.7.2).  Choosing not to transmit is always
-permitted by flow control, so the decision to stall PUSH frames imposes no
-requirement on a conforming peer.
+one with no data to send — so they are not specified here (Section 5.7.2).
+Choosing not to transmit is always permitted by flow control, so the decision
+to stall PUSH frames imposes no requirement on a conforming peer.
 
 One constraint is nonetheless normative, because getting it wrong can deadlock
 the session: whatever backpressure an implementation applies, the following

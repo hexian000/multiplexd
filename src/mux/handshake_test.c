@@ -286,7 +286,6 @@ T_DECLARE_CASE(test_proto_hello_build_and_parse_roundtrip)
 		.reject_inbound = true,
 		.lossymux = true,
 		.has_session_id = true,
-		.has_resume_seq = true,
 		.resume_seq = 23,
 		.has_identity = true,
 	};
@@ -314,8 +313,6 @@ T_DECLARE_CASE(test_proto_hello_build_and_parse_roundtrip)
 	T_EXPECT(parsed.reject_inbound);
 	T_EXPECT(parsed.lossymux);
 	T_EXPECT(parsed.has_session_id);
-	/* has_resume_seq is not populated on the parse side (has_session_id is
-	 * the resume discriminant); only the resume_seq value is read back. */
 	T_EXPECT_EQ(parsed.resume_seq, hello.resume_seq);
 	T_EXPECT(parsed.has_identity);
 	T_EXPECT(
@@ -494,11 +491,105 @@ T_DECLARE_CASE(test_handshake_enqueue_hello_includes_session_identity_and_resume
 	T_EXPECT(parsed.lossymux);
 	T_EXPECT(offered_lossymux);
 	T_EXPECT(parsed.has_session_id);
-	/* has_resume_seq is not populated on the parse side; only resume_seq is. */
 	T_EXPECT_EQ(parsed.resume_seq, (uint_least32_t)41);
 	T_EXPECT_EQ(unreported, (uint_least32_t)0);
 	T_EXPECT(parsed.has_identity);
 	T_EXPECT_STREQ(parsed.identity, "cli-service");
+}
+
+T_DECLARE_CASE(test_handshake_reloads_outbound_identity)
+{
+	struct frame_pool_ctx pool_ctx = { 0 };
+	struct mux_session ss;
+	setup_session(&ss, &pool_ctx, false);
+	static const struct {
+		const char *claim;
+		bool resume;
+		const char *expected;
+	} attempts[] = {
+		{ "first", false, "first" },   { "superseded", true, "first" },
+		{ "second", false, "second" }, { NULL, true, "second" },
+		{ "second", true, "second" },  { NULL, false, NULL },
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(attempts); i++) {
+		char *const claim = attempts[i].claim != NULL ?
+					    strdup(attempts[i].claim) :
+					    NULL;
+		T_CHECK(attempts[i].claim == NULL || claim != NULL);
+		mux_handshake_set_next_identity(&ss, claim);
+		ss.handshake.has_session_id = attempts[i].resume;
+		T_CHECK(mux_handshake_enqueue_hello(
+			&ss, PROTO_MSG_CLIENT_HELLO, attempts[i].resume));
+		struct mux_frame *const frame = ss.wire.sendbuf.head;
+		T_CHECK(frame != NULL);
+		struct proto_hello parsed;
+		T_CHECK(proto_hello_parse(
+			&ss, frame->data + MUX_FRAME_HEADER_SIZE,
+			frame->len - MUX_FRAME_HEADER_SIZE, &parsed));
+		mux_frame_list_clear(&ss.wire.sendbuf, &ss.pool);
+		T_EXPECT_EQ(parsed.has_identity, attempts[i].expected != NULL);
+		if (parsed.has_identity) {
+			T_EXPECT_STREQ(parsed.identity, attempts[i].expected);
+		}
+	}
+	teardown_session(&ss);
+}
+
+T_DECLARE_CASE(test_handshake_fresh_session_retries_if_offered_claim_changed)
+{
+	struct frame_pool_ctx pool_ctx = { 0 };
+	struct mux_session ss;
+	setup_session(&ss, &pool_ctx, false);
+	ss.handshake.has_session_id = true;
+	char *const rotated = strdup("rotated");
+	T_CHECK(rotated != NULL);
+	mux_handshake_set_next_identity(&ss, rotated);
+	struct proto_hello reply = { .has_session_id = true };
+	/* A matching ID resumes with the original (absent) claim. */
+	handshake_mock_reset();
+	T_EXPECT(process_hello_client(&ss, &reply));
+	T_EXPECT(ss.handshake.identity == NULL);
+	reply.session_id[0] = 1;
+	const bool fallback = process_hello_client(&ss, &reply);
+	/* Reload can also arrive between an initial ClientHello and its reply. */
+	ss.state = SESSION_HANDSHAKE;
+	ss.handshake.has_session_id = false;
+	const bool fresh = process_hello_client(&ss, &reply);
+	free(ss.handshake.next_identity);
+	teardown_session(&ss);
+	T_EXPECT(!fallback);
+	T_EXPECT(!fresh);
+	T_EXPECT_EQ(g_reset_calls, 2);
+}
+
+T_DECLARE_CASE(test_handshake_initial_hello_emits_zero_resume_sequence)
+{
+	struct frame_pool_ctx pool_ctx = { 0 };
+	struct mux_session ss;
+	struct proto_hello parsed;
+
+	handshake_mock_reset();
+	setup_session(&ss, &pool_ctx, false);
+	ss.unacked.recv_seq = UINT32_MAX;
+	ss.unacked.unreported = 7;
+
+	T_EXPECT(mux_handshake_enqueue_hello(
+		&ss, PROTO_MSG_CLIENT_HELLO, false));
+	T_CHECK(ss.wire.sendbuf.head != NULL);
+	unsigned char *const json =
+		ss.wire.sendbuf.head->data + MUX_FRAME_HEADER_SIZE;
+	const bool emitted_zero =
+		strstr((const char *)json, "\"resume_seq\":0") != NULL;
+	const bool parse_ok = proto_hello_parse(
+		&ss, json, ss.wire.sendbuf.head->len - MUX_FRAME_HEADER_SIZE,
+		&parsed);
+	const uint_least32_t unreported = ss.unacked.unreported;
+	mux_frame_put(&ss.pool, ss.wire.sendbuf.head);
+	T_EXPECT(emitted_zero);
+	T_EXPECT(parse_ok);
+	T_EXPECT(!parsed.has_session_id);
+	T_EXPECT_EQ(parsed.resume_seq, (uint_least32_t)0);
+	T_EXPECT_EQ(unreported, (uint_least32_t)7);
 }
 
 /* An identity.claim too long for the wire hello's identity field must be
@@ -592,7 +683,7 @@ T_DECLARE_CASE(test_handshake_enqueue_hello_bounds_claim_at_max_claim_len)
 
 /* Declare a stack-backed frame with a real payload buffer: struct mux_frame's
  * data[] is a flexible array member, so a bare `struct mux_frame f` has no
- * payload storage.  Zero-initialised; pointer named @p name. */
+ * payload storage.  Zero-initialized; pointer named @p name. */
 #define TEST_FRAME(name)                                                       \
 	alignas(max_align_t) unsigned char name##_buf_[MUX_FRAME_OBJECT_SIZE(  \
 		(size_t)MUX_MAX_PAYLOAD_SIZE)] = { 0 };                        \
@@ -718,7 +809,6 @@ T_DECLARE_SUBCASE(
 		.msgid = PROTO_MSG_SERVER_HELLO,
 		.has_identity = claim != NULL,
 		.has_session_id = true,
-		.has_resume_seq = resume,
 	};
 
 	setup_session(&ss, &pool_ctx, false);
@@ -1048,7 +1138,6 @@ T_DECLARE_CASE(test_handshake_process_resume_hello_calls_on_resume_match)
 	struct proto_hello hello = {
 		.msgid = PROTO_MSG_CLIENT_HELLO,
 		.has_session_id = true,
-		.has_resume_seq = true,
 		.resume_seq = 99,
 	};
 
@@ -1100,7 +1189,6 @@ T_DECLARE_CASE(
 	struct proto_hello hello = {
 		.msgid = PROTO_MSG_CLIENT_HELLO,
 		.has_session_id = true,
-		.has_resume_seq = true,
 		.resume_seq = 99,
 	};
 	struct proto_hello parsed;
@@ -1254,7 +1342,6 @@ T_DECLARE_CASE(test_handshake_process_confirmed_resume_ack_rejected)
 	struct proto_hello hello = {
 		.msgid = PROTO_MSG_SERVER_HELLO,
 		.has_session_id = true,
-		.has_resume_seq = true,
 		.resume_seq = 123,
 	};
 
@@ -1295,7 +1382,6 @@ T_DECLARE_CASE(test_handshake_process_confirmed_resume_calls_resume_ack_recv)
 	struct proto_hello hello = {
 		.msgid = PROTO_MSG_SERVER_HELLO,
 		.has_session_id = true,
-		.has_resume_seq = true,
 		.resume_seq = 123,
 	};
 
@@ -1339,7 +1425,6 @@ T_DECLARE_CASE(test_handshake_process_confirmed_resume_rearms_write_watcher)
 	struct proto_hello hello = {
 		.msgid = PROTO_MSG_SERVER_HELLO,
 		.has_session_id = true,
-		.has_resume_seq = true,
 		.resume_seq = 7,
 	};
 
@@ -1397,7 +1482,6 @@ T_DECLARE_CASE(test_handshake_completion_state_change_does_not_replay)
 	struct proto_hello hello = {
 		.msgid = PROTO_MSG_SERVER_HELLO,
 		.has_session_id = true,
-		.has_resume_seq = true,
 		.resume_seq = 7,
 	};
 
@@ -1493,7 +1577,6 @@ T_DECLARE_CASE(test_worst_case_hello_fits_minimum_frame)
 		.reject_inbound = false,
 		.lossymux = false,
 		.has_session_id = true,
-		.has_resume_seq = true,
 		.resume_seq = UINT32_MAX,
 		.has_identity = true,
 	};
@@ -1894,7 +1977,6 @@ static size_t gen_hello_build(unsigned char *restrict buf, const size_t cap)
 	}
 
 	if (prng_bool()) {
-		hello.has_resume_seq = true;
 		hello.resume_seq = k_build_seqs[prng_range(
 			sizeof(k_build_seqs) / sizeof(k_build_seqs[0]))];
 	}
@@ -2223,6 +2305,7 @@ T_DECLARE_CASE(test_client_first_hello_reuses_empty_stream_table)
 static const struct testing_suite suite[] = {
 	T_CASE(test_hello_parses_in_place_without_touching_following_frame),
 	T_CASE(test_client_first_hello_reuses_empty_stream_table),
+	T_CASE(test_handshake_initial_hello_emits_zero_resume_sequence),
 	T_CASE(test_handshake_reuses_unchanged_peer_identity_and_reverifies),
 	T_CASE(test_proto_hello_build_and_parse_roundtrip),
 	T_CASE(test_proto_hello_build_and_parse_max_identity),
@@ -2234,6 +2317,8 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_proto_hello_parse_rejects_invalid_utf8_identity),
 	T_CASE(test_proto_hello_parse_accepts_well_formed_utf8_identity),
 	T_CASE(test_handshake_enqueue_hello_includes_session_identity_and_resume),
+	T_CASE(test_handshake_reloads_outbound_identity),
+	T_CASE(test_handshake_fresh_session_retries_if_offered_claim_changed),
 	T_CASE(test_handshake_enqueue_hello_omits_oversized_identity),
 	T_CASE(test_handshake_enqueue_hello_bounds_claim_at_max_claim_len),
 	T_CASE(test_handshake_process_server_hello_assigns_peer_identity),

@@ -31,8 +31,8 @@
 
 /**
  * @brief Per-stream I/O event watcher for direct (non-attach-fd) mode.
- * @note EV_READ fires on data available, peer FIN (recv returns 0), or a peer
- * RST or local abort (recv returns -1/ECONNRESET); EV_WRITE fires when the
+ * @note EV_READ fires on buffered data, peer FIN, peer RST, or local abort.
+ * See mux_stream_recv() for data, EOF, and error results. EV_WRITE fires when the
  * send window opens, and never after mux_stream_shutdown(). A session that
  * tears its streams down while the stream is still open -- mux_shutdown(), the
  * end of a mux_drain(), a reset, or a resume the peer rejects -- ends it as a
@@ -76,6 +76,8 @@ bool mux_stream_io_start(struct ev_loop *loop, mux_stream_io *restrict w);
 
 /**
  * @brief Change the events a stream I/O watcher reports.
+ * @note Before start, this sets the initial event mask. An active watcher
+ * reports newly enabled events that are already ready.
  * @param loop Event loop.
  * @param[in] w Stream I/O watcher.
  * @param events New event mask (EV_READ | EV_WRITE).
@@ -115,17 +117,18 @@ int mux_stream_send(
  * @brief Copy up to *len bytes from the receive buffer.
  * @param s Target stream.
  * @param[out] buf Destination.
- * @param[inout] len In: buffer capacity. Out: bytes copied (zero means peer
- * FIN).
+ * @param[inout] len In: buffer capacity. Out on success: bytes copied. With
+ * positive capacity, success with zero bytes indicates EOF. With zero capacity,
+ * a read can also succeed with zero bytes while data remains buffered.
  * @return 0 on success; -1/ECONNRESET on a peer RST or local abort (e.g. a
  * local I/O failure, or its session tearing its streams down), -1/EAGAIN when
  * no data is available.
  * @note After ECONNRESET the stream is closed but @p s stays valid until the
  * caller gives it up with mux_stream_close(), which it must still call.
- * @note If the local side has also sent FIN (CLOSING) and the buffer drains,
- * the stream closes inside this call — do not use @p s again after a zero
- * return. In CLOSE_WAIT (local FIN not yet sent) @p s stays valid; follow up
- * with mux_stream_shutdown() or mux_stream_close().
+ * @note In CLOSING (both FINs), the call that copies the last buffered bytes
+ * retains @p s. A read with the buffer already empty returns EOF and releases
+ * @p s. In CLOSE_WAIT (only the peer has sent FIN), EOF retains @p s for
+ * mux_stream_shutdown() or mux_stream_close().
  */
 int mux_stream_recv(
 	struct mux_stream *s, void *restrict buf, size_t *restrict len);

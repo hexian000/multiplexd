@@ -65,7 +65,7 @@ static void reset_samples(struct estimator_ctx *restrict est)
 
 void mux_estimator_suspend(struct mux_session *restrict ss)
 {
-	struct estimator_ctx *const restrict est = &ss->estimator;
+	struct estimator_ctx *const est = &ss->estimator;
 	est->ping_in_flight = false;
 	reset_samples(est);
 }
@@ -78,19 +78,20 @@ send_ping(struct mux_session *restrict ss, const int_fast64_t now_ns)
 	if (!mux_session_send_oob(ss, MUX_CTRL_PING, payload, sizeof(payload))) {
 		return false;
 	}
-	struct estimator_ctx *const restrict est = &ss->estimator;
+	struct estimator_ctx *const est = &ss->estimator;
 	est->last_probe_ns = now_ns;
 	est->ping_in_flight = true;
 	return true;
 }
 
 /* Shared probe-start/rate-limit/accumulate logic for mux_estimator_add and
- * mux_estimator_add_acked, parameterized by direction. */
+ * mux_estimator_add_acked, parameterized by direction. ss, est and d alias
+ * the selected sample, so they must not carry independent restrict contracts. */
 static void run_probe_cycle(
-	struct mux_session *restrict ss, struct estimator_dir_ctx *restrict d,
+	struct mux_session *ss, struct estimator_dir_ctx *d,
 	const char *restrict label, const uint_fast64_t bytes)
 {
-	struct estimator_ctx *const restrict est = &ss->estimator;
+	struct estimator_ctx *const est = &ss->estimator;
 	const size_t sample =
 		(size_t)MIN((uintmax_t)bytes, (uintmax_t)SIZE_MAX);
 	const int_fast64_t sent_ns = clock_monotonic_ns();
@@ -294,7 +295,7 @@ static void calc_dir(
 void mux_estimator_calculate(
 	struct mux_session *restrict ss, const int_fast64_t sent_ns)
 {
-	struct estimator_ctx *const restrict est = &ss->estimator;
+	struct estimator_ctx *const est = &ss->estimator;
 	if (!est->ping_in_flight || sent_ns != est->last_probe_ns) {
 		LOGD_F("discarding PONG: sent_ns=%" PRIdFAST64
 		       " last_probe_ns=%" PRIdLEAST64,
@@ -329,8 +330,8 @@ void mux_estimator_calculate(
 	calc_dir(ss, &est->tx, "tx", &cycle);
 	session_publish_estimate(ss);
 
-	const struct estimator_dir_ctx *const restrict rx = &est->rx;
-	const struct estimator_dir_ctx *const restrict tx = &est->tx;
+	const struct estimator_dir_ctx *const rx = &est->rx;
+	const struct estimator_dir_ctx *const tx = &est->tx;
 	MUX_LOG_F(
 		INFO, ss,
 		"PONG: rtt=%.1f ms (min=%.1f ms) rx{bw=%" PRIdFAST64

@@ -44,7 +44,7 @@ void mux_session_recv_pong(
 	struct mux_session *restrict ss, const struct mux_header *restrict hdr,
 	size_t frame_size);
 
-/* Update session_window towards max(peer_stream_window,
+/* Update session_window toward max(peer_stream_window,
  * ceil(window_bytes / MUX_WINDOW_UNIT), initial_frames).  Unconditional: the
  * callers gate on auto_session_window before calling. */
 void mux_session_update_session_window(

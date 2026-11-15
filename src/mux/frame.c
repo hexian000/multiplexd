@@ -183,7 +183,7 @@ struct mux_frame_ring *mux_frame_ring_grow(struct mux_frame_ring *r)
 	for (size_t i = 0; i < old_count; i++) {
 		nr->entries[i] = r->entries[(r->head + i) & (old_cap - 1)];
 	}
-	/* Slots beyond the linearised entries are raw malloc memory; clear them
+	/* Slots beyond the linearized entries are raw malloc memory; clear them
 	 * so unused slots read as NULL like a freshly allocated ring. */
 	for (size_t i = old_count; i < new_cap; i++) {
 		nr->entries[i] = NULL;

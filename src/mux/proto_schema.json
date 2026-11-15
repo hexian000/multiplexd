@@ -34,7 +34,7 @@
         },
         "extensions": {
             "type": "object",
-            "description": "Extension negotiation object; absent is treated as {} (spec §5.2.2). Unrecognised keys MUST be silently ignored.",
+            "description": "Extension negotiation object; absent is treated as {} (spec §5.2.2). Unrecognized keys MUST be silently ignored.",
             "properties": {
                 "reject_inbound": {
                     "type": "boolean",

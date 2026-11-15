@@ -123,7 +123,7 @@ The wire format is a fixed 8-byte frame header followed by an optional payload; 
 | **TCP half-close**         | FIN end-to-end transparent                                                       | END_STREAM bound to RPC lifecycle; no general TCP half-close semantics         | Channel EOF maps to TCP FIN; half-close preserved                          |
 | **Session resumption**     | Transparent; unacknowledged frames replayed                                      | None                                                                           | None                                                                       |
 | **Inter-stream fairness**  | Deficit round-robin scheduler; byte-granularity fairness                         | Round-robin scheduler; frame-granularity fairness                              | No inter-stream scheduler; fairness not guaranteed                         |
-| **Flow control**           | Per-stream byte window + session-wide unacked-frame cap; cap blocks payload only | Per-stream byte window + connection-level byte window (both byte-based)        | Per-channel byte window only                                               |
+| **Flow control**           | Per-stream byte window + session-wide unacknowledged payload byte threshold; stalls payload only | Per-stream byte window + connection-level byte window (both byte-based)        | Per-channel byte window only                                               |
 | **Adaptive window tuning** | Per-direction 2-phase BDP estimator                                              | Monotonic BDP estimator                                                        | Fixed; manual tuning                                                       |
 | **Memory back-pressure**   | Linear throttle via `mem_pressure.lo` / `mem_pressure.hi`                        | None                                                                           | None                                                                       |
 | **Config reload**          | Updates live settings; normally drains existing sessions in-process              | None built-in                                                                  | Re-execs the master process; existing child processes drain naturally      |
@@ -440,7 +440,7 @@ Same as `GET /stats`, plus per-interval bandwidth rates and server CPU load deri
 
 Returns metrics in Prometheus exposition format, including cumulative counters and gauges for current session/stream counts and server load.
 
-Metrics come in two flavours (lossymux adds `multiplexd_datagrams_total`, `multiplexd_datagram_bytes_total`, `multiplexd_datagrams_dropped_total`, `multiplexd_udp_flows` and their `multiplexd_session_*` counterparts):
+Metrics come in two flavors (lossymux adds `multiplexd_datagrams_total`, `multiplexd_datagram_bytes_total`, `multiplexd_datagrams_dropped_total`, `multiplexd_udp_flows` and their `multiplexd_session_*` counterparts):
 
 - **Process-wide totals** — the unlabeled series, e.g. `multiplexd_send_buffered_frames`. These cover every tunnel, and monotonic counters keep accumulating across tunnel closures.
 - **Per-tunnel series** — the `multiplexd_session_*` family, labeled `identity` (the peer's identity) and `tunnel` (a monotonic, never-reused per-process index that stays stable across a tunnel's reconnects). Paired directional values carry `direction="rx"` / `direction="tx"`.
@@ -578,7 +578,7 @@ Run these helper scripts from the repository root:
 - [`scripts/gprof.py`](scripts/gprof.py) runs a focused gprof benchmark build and writes `build/gprof.md`
 - [`scripts/linearity_test.py`](scripts/linearity_test.py) runs a bidirectional throughput/CPU linearity benchmark across increasing bandwidth limits and writes `build/linearity_report.md`; it works on every TLS backend, and in plaintext on a build without TLS. Its own unit tests, [`scripts/linearity_test_test.py`](scripts/linearity_test_test.py), are registered with `ctest` when CMake finds a Python 3 interpreter
 - [`scripts/lint.py`](scripts/lint.py) runs clang-tidy on production sources and writes `build/lint.md`
-- [`scripts/smoke_test.py`](scripts/smoke_test.py) runs a multi-scenario end-to-end smoke test against live server/client topologies: byte-exact bidirectional transfers, high stream concurrency, TCP half-close, bulk/interactive (DRR) coexistence, the observability API, hot config reload, identity routing with parallel tunnels, randomised TCP fuzzing, session resumption across transport loss, and graceful shutdown under load (`--quick` for a fast run)
+- [`scripts/smoke_test.py`](scripts/smoke_test.py) runs a multi-scenario end-to-end smoke test against live server/client topologies: byte-exact bidirectional transfers, high stream concurrency, TCP half-close, bulk/interactive (DRR) coexistence, the observability API, hot config reload, identity routing with parallel tunnels, randomized TCP fuzzing, session resumption across transport loss, and graceful shutdown under load (`--quick` for a fast run)
 
 ## Deployment Notes
 

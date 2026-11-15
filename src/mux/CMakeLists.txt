@@ -109,8 +109,8 @@ add_mux_test(estimator_test
     estimator_test.c
 )
 
-# White-box: compiles wire.c into the TU.  wire.c is self-contained (TLS +
-# real socket I/O); only the leaf frame.c is linked, no collaborators mocked.
+# White-box: compiles wire.c into the TU with real socket I/O, the TLS backend,
+# and test-local TLS receive error injection.
 add_mux_test(wire_test
     frame.c frame.h
     wire_test.c

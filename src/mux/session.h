@@ -205,13 +205,15 @@ struct mux_session {
 	/* shut down once the last stream closes; set by mux_session_drain(). */
 	bool draining : 1;
 
-	/* Unacked-frame cap (the send-stall gate); auto mode tracks the TX BDP
-	 * above an initial-window floor. */
+	/* Session send-stall threshold in MUX_WINDOW_UNIT credit units, based on
+	 * unacknowledged payload bytes; independent of the retransmit allocation
+	 * budget. Auto mode tracks the TX BDP above an initial-window floor. */
 	uint_least32_t session_window;
-	/* Per-stream receive window (frames); auto mode tracks the RX BDP.
-	 * Granted recv_window is not clawed back on shrink. */
+	/* Per-stream receive window in MUX_WINDOW_UNIT credit units; auto mode
+	 * tracks the RX BDP. Granted recv_window is not clawed back on shrink. */
 	uint_least32_t stream_window;
-	/* Peer's per-stream receive window (frames); updated on each SYN/SYN|ACK. */
+	/* Peer's per-stream receive window in MUX_WINDOW_UNIT credit units;
+	 * updated on each SYN/SYN|ACK. */
 	uint_least32_t peer_stream_window;
 
 	/* Relaxed-atomic mirrors of session-thread-owned gauges, published at their
@@ -400,13 +402,14 @@ void mux_session_set_config(
 	struct mux_session *restrict ss,
 	const struct mux_session_config *restrict conf);
 
-/* Begin I/O: accepted -> start handshake; client (fd=-1) -> no-op;
- * call mux_attach_fd() afterward to supply a connected fd. */
+/* Begin the handshake on an accepted socket. A client with fd == -1 waits
+ * for mux_attach_fd() to supply its socket. */
 void mux_session_start(struct mux_session *ss);
 
-/* Accept a connected fd and transition to SESSION_CONNECT.
+/* Take ownership of a connected or connecting socket and enter SESSION_CONNECT
+ * to check the connection result on the event loop.
  * Valid from SESSION_INIT (initial connect), SESSION_SUSPENDED (resume),
- * or SESSION_CLOSED (reconnect after idle/timeout).  Takes fd ownership. */
+ * or SESSION_CLOSED (reconnect after idle/timeout). */
 void mux_session_attach_fd(struct mux_session *ss, int fd);
 
 /* Drop in-flight data, close all streams, and begin the transport close sequence. */

@@ -857,7 +857,7 @@ T_DECLARE_CASE(test_session_set_config_preserves_suspended_resume_deadline)
  * 0.0, armed by mux_session_initiate_shutdown and left running across the
  * CLOSING->CLOSE_WAIT transition). The old guard skipped only SUSPENDED, so a
  * reload here ran ev_timer_again with repeat = connect_timeout: a schema-legal
- * connect_timeout of 0 stops the timer, cancelling the close watchdog so a peer
+ * connect_timeout of 0 stops the timer, canceling the close watchdog so a peer
  * that never finishes the close handshake wedges the session in CLOSING/
  * CLOSE_WAIT forever (never freed); a nonzero value turns the one-shot into a
  * periodic timer and resets the elapsed deadline. Covers both states and both
@@ -918,7 +918,7 @@ T_DECLARE_CASE(test_session_set_config_preserves_graceful_close_deadline)
 	teardown_fixture(&fx);
 
 	/* In every case the close deadline is untouched: still armed (not
-	 * cancelled) and still a one-shot (repeat 0.0, not turned periodic). */
+	 * canceled) and still a one-shot (repeat 0.0, not turned periodic). */
 	for (size_t i = 0; i < NCASES; i++) {
 		T_EXPECT(active[i]);
 		T_EXPECT_EQ(repeat[i], 0.0);
@@ -949,6 +949,94 @@ T_DECLARE_CASE(test_session_initiate_shutdown_skips_close_deadline_when_disabled
 	teardown_fixture(&fx);
 }
 
+struct peer_close_probe {
+	struct ev_loop *loop;
+	struct mux_session *live;
+	struct frame_pool_ctx pool;
+	size_t closed;
+};
+
+static void cleanup_peer_close(void *data)
+{
+	struct peer_close_probe *const probe = data;
+	if (probe->live != NULL) {
+		mux_session_close(probe->live);
+		probe->live = NULL;
+	}
+	if (probe->loop != NULL) {
+		ev_loop_destroy(probe->loop);
+		probe->loop = NULL;
+	}
+	g_wire_shutdown_result = WIRE_SHUTDOWN_DONE;
+}
+
+static void release_on_peer_close_timeout(
+	void *data, struct mux_session *ss, const enum mux_event event,
+	const union mux_event_data edata)
+{
+	(void)edata;
+	struct peer_close_probe *const probe = data;
+	if (event == MUX_EVENT_CLOSED) {
+		probe->closed++;
+		probe->live = NULL;
+		mux_session_close(ss);
+	}
+}
+
+/* A terminal peer close enters CLOSING without initiate_shutdown. A pending
+ * reciprocal shutdown must retain a one-shot deadline, unless disabled. */
+T_DECLARE_CASE(test_peer_close_pending_shutdown_deadline)
+{
+	for (int timeout = 0; timeout <= 3; timeout += 3) {
+		static struct peer_close_probe probe;
+		probe = (struct peer_close_probe){ 0 };
+		T_CLEANUP(cleanup_peer_close, &probe);
+		probe.loop = ev_loop_new(EVFLAG_AUTO);
+		T_CHECK(probe.loop != NULL);
+		struct mux_session_config conf = mux_session_config_default;
+		conf.connect_timeout = timeout;
+		const struct mux_callbacks callbacks = {
+			.on_event = release_on_peer_close_timeout,
+		};
+		probe.live = mux_session_new(
+			probe.loop,
+			&(struct mux_session_opts){
+				.fd = -1,
+				.id =
+					(const unsigned char[MUX_SESSION_ID_LEN]){
+						0 },
+				.conf = &conf,
+				.pool = make_pool(&probe.pool),
+				.callbacks = &callbacks,
+				.userdata = &probe,
+			});
+		T_CHECK(probe.live != NULL);
+		probe.live->state = SESSION_ESTABLISHED;
+		mux_session_set_state(probe.live, SESSION_CLOSING);
+		g_wire_shutdown_result = WIRE_SHUTDOWN_PENDING;
+		closing_cb(probe.live);
+		T_EXPECT_EQ(
+			probe.live->state, (enum session_state)SESSION_CLOSING);
+		const bool armed = ev_is_active(&probe.live->w_connect_timeout);
+		T_EXPECT(armed == (timeout > 0));
+		if (armed) {
+			T_EXPECT_EQ(probe.live->w_connect_timeout.repeat, 0.0);
+			T_EXPECT(
+				fabs(ev_timer_remaining(
+					     probe.loop,
+					     &probe.live->w_connect_timeout) -
+				     (double)timeout) < timer_tolerance);
+			/* Deliver expiry explicitly: no wall-clock wait is needed. */
+			ev_invoke(
+				probe.loop, &probe.live->w_connect_timeout,
+				EV_TIMER);
+			T_EXPECT(probe.live == NULL);
+			T_EXPECT_EQ(probe.closed, (size_t)1);
+		}
+		cleanup_peer_close(&probe);
+	}
+}
+
 T_DECLARE_CASE(test_session_drain_sets_draining_flag)
 {
 	static struct session_fixture fx;
@@ -960,7 +1048,7 @@ T_DECLARE_CASE(test_session_drain_sets_draining_flag)
 
 	/* Use SESSION_INIT so that mux_session_drain does not trigger an
 	 * immediate mux_session_initiate_shutdown (which would require timer
-	 * initialisation and leave the session CLOSED). */
+	 * initialization and leave the session CLOSED). */
 	fx.ss.state = SESSION_INIT;
 	mux_session_drain(&fx.ss);
 	T_EXPECT(fx.ss.draining);
@@ -3499,6 +3587,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_session_set_config_preserves_suspended_resume_deadline),
 	T_CASE(test_session_set_config_preserves_graceful_close_deadline),
 	T_CASE(test_session_initiate_shutdown_skips_close_deadline_when_disabled),
+	T_CASE(test_peer_close_pending_shutdown_deadline),
 	T_CASE(test_session_drain_sets_draining_flag),
 	T_CASE(test_socket_user_timeout_sets_option),
 	T_CASE(test_session_log_frame_header_formats_flags),

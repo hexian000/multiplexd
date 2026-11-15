@@ -133,7 +133,7 @@ void mux_sched_flush_ctrl(struct mux_session *ss);
  * stream enters the delay list or when a deferred session ACK is pending. */
 void mux_sched_coalesce_arm(struct mux_session *restrict ss);
 
-/* Initialise the w_coalesce watcher; called once in mux_session_new. */
+/* Initialize the w_coalesce watcher; called once in mux_session_new. */
 void mux_sched_init(struct mux_session *restrict ss);
 
 #endif /* MUX_SCHED_H */

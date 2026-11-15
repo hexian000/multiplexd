@@ -171,8 +171,8 @@ static void stream_stop(struct mux_stream *s)
 
 /* Discard the stream's payload storage and hand its bytes back to the session
  * gauges (spec §4.3.4 requires dropping pending outbound data on an abortive
- * close; a tombstone needs only the stream ID). Idempotent: the paths that
- * already reset the receive buffer leave nothing for this to subtract. */
+ * close; a tombstone needs only the stream ID). Idempotent: cleared queues and
+ * receive storage leave nothing for another call to subtract. */
 static void stream_release_buffers(struct mux_stream *restrict s)
 {
 	struct mux_session *const restrict ss = s->session;
@@ -789,18 +789,7 @@ void mux_stream_free(struct mux_stream *s)
 	/* Safety net: detach/stop without invoking callbacks. */
 	stream_detach_user(s);
 	stream_stop(s);
-	ASSERT(s->session->send_buffered_frames >= s->send_queue.count);
-	s->session->send_buffered_frames -= s->send_queue.count;
-	COUNTER_SUB(
-		s->session->cnt.buffers.send_buffered_frames,
-		s->send_queue.count);
-	mux_frame_list_clear(&s->send_queue, &s->session->pool);
-	ASSERT(s->session->recv_buffered_bytes >= bytebuf_readable(s->recvbuf));
-	s->session->recv_buffered_bytes -= bytebuf_readable(s->recvbuf);
-	COUNTER_SUB(
-		s->session->cnt.buffers.recv_buffered_bytes,
-		bytebuf_readable(s->recvbuf));
-	bytebuf_free(s->recvbuf);
+	stream_release_buffers(s);
 	if (!s->is_direct && s->socket.w_io.fd != -1) {
 		/* stream_mark_closed releases the fd of every stream that ends on its
 		 * own, so one still attached here is being torn down with its
@@ -889,6 +878,21 @@ static bool stream_attachable(const struct mux_stream *restrict s)
 	}
 }
 
+static bool stream_accept(struct mux_stream *s)
+{
+	const uint_fast32_t inc = mux_stream_grant_inc(s);
+	if (!mux_session_send_ctrl(
+		    s->session, s->id, MUX_FLAG_SYN | MUX_FLAG_ACK, inc)) {
+		STREAM_LOG(WARNING, s, "SYN|ACK failed (OOM), aborting stream");
+		mux_stream_abort(s, MUX_STATUS_INTERNAL_ERROR);
+		return false;
+	}
+	s->grant_sent += inc * MUX_WINDOW_UNIT;
+	s->ack_pending = false;
+	stream_set_state(s, STREAM_ESTABLISHED);
+	return true;
+}
+
 void mux_stream_do_attach_fd(struct mux_stream *s, const int fd)
 {
 	if (!stream_attachable(s)) {
@@ -924,19 +928,9 @@ void mux_stream_do_attach_fd(struct mux_stream *s, const int fd)
 		ev_io_set(&s->socket.w_io, fd, EV_WRITE);
 		/* SYN|ACK now so the peer can send while local connect() is in
 		 * progress; received data buffers until the connection completes. */
-		const uint_fast32_t inc = mux_stream_grant_inc(s);
-		if (!mux_session_send_ctrl(
-			    s->session, s->id, MUX_FLAG_SYN | MUX_FLAG_ACK,
-			    inc)) {
-			STREAM_LOG(
-				WARNING, s,
-				"SYN|ACK failed (OOM), aborting stream");
-			mux_stream_abort(s, MUX_STATUS_INTERNAL_ERROR);
+		if (!stream_accept(s)) {
 			return;
 		}
-		s->grant_sent += inc * MUX_WINDOW_UNIT;
-		s->ack_pending = false;
-		stream_set_state(s, STREAM_ESTABLISHED);
 		s->socket.connected = false;
 		if (s->socket.w_timeout.repeat > 0.0) {
 			ev_timer_again(loop, &s->socket.w_timeout);
@@ -1002,25 +996,9 @@ bool mux_stream_do_io_start(struct ev_loop *loop, struct mux_stream_io *w)
 	if (s->state == STREAM_SYN_RECEIVED) {
 		/* Passive opener: local side is ready, complete the handshake. */
 		STREAM_LOG(INFO, s, "stream accepted (direct)");
-		const uint_fast32_t inc = mux_stream_grant_inc(s);
-		if (!mux_session_send_ctrl(
-			    s->session, s->id, MUX_FLAG_SYN | MUX_FLAG_ACK,
-			    inc)) {
-			STREAM_LOG(
-				WARNING, s,
-				"SYN|ACK failed (OOM), aborting stream");
-			mux_stream_abort(s, MUX_STATUS_INTERNAL_ERROR);
-			/* mux_stream_abort severed the binding for this direct stream
-			 * (stream_detach_user cleared w->stream and dropped any
-			 * pending event), so honor the "false => binding severed,
-			 * no event will fire" contract like the not-attachable path
-			 * above -- returning true would leave the caller waiting on
-			 * a detached watcher for an event that never comes. */
+		if (!stream_accept(s)) {
 			return false;
 		}
-		s->grant_sent += inc * MUX_WINDOW_UNIT;
-		s->ack_pending = false;
-		stream_set_state(s, STREAM_ESTABLISHED);
 	} else {
 		STREAM_LOG(VERBOSE, s, "direct attach (active)");
 	}
@@ -1642,13 +1620,6 @@ void mux_stream_recv_rst(struct mux_stream *s, const uint_fast16_t status)
 	/* Discard outbound frames and the inbound receive buffer (spec §4.3.4:
 	 * data buffered in the receive buffer MUST be discarded on RST). */
 	mux_session_discard_stream_frames(s->session, s->id);
-	ASSERT(s->session->recv_buffered_bytes >= bytebuf_readable(s->recvbuf));
-	s->session->recv_buffered_bytes -= bytebuf_readable(s->recvbuf);
-	COUNTER_SUB(
-		s->session->cnt.buffers.recv_buffered_bytes,
-		bytebuf_readable(s->recvbuf));
-	bytebuf_reset(s->recvbuf);
-	s->buffered_bytes = 0;
 	stream_mark_closed(s);
 }
 

@@ -71,7 +71,7 @@ static bool proto_hello_build(
 			.str = msg->has_session_id ? id_b64 : NULL,
 			.len = msg->has_session_id ? SESSION_ID_B64 : 0,
 		},
-		.resume_seq = msg->has_resume_seq ? (unsigned)msg->resume_seq : 0,
+		.resume_seq = (unsigned)msg->resume_seq,
 		.extensions = {
 			.has_reject_inbound = true,
 			.has_lossymux = true,
@@ -225,11 +225,6 @@ static bool proto_hello_parse(
 	out->has_session_id = obj.session_id.str != NULL;
 
 	out->resume_seq = (uint_least32_t)obj.resume_seq;
-	/* has_resume_seq is only consulted on the outbound-build struct, and only to
-	 * select the resume_seq *value* (recv_seq vs 0) -- the marshaller emits the
-	 * resume_seq field unconditionally. The resume discriminant on the inbound
-	 * path is has_session_id (resume_seq=0 is a valid value), so the parsed copy
-	 * is left at its zero-initialized false rather than populated write-only. */
 
 	out->has_identity = false;
 	if (obj.extensions.identity.str != NULL) {
@@ -258,6 +253,21 @@ done:
 	return ok;
 }
 
+void mux_handshake_set_next_identity(struct mux_session *ss, char *identity)
+{
+	struct handshake_ctx *const hs = &ss->handshake;
+	free(hs->next_identity);
+	hs->identity_changed = (identity == NULL || hs->identity == NULL) ?
+				       identity != hs->identity :
+				       strcmp(identity, hs->identity) != 0;
+	if (hs->identity_changed) {
+		hs->next_identity = identity;
+	} else {
+		free(identity);
+		hs->next_identity = NULL;
+	}
+}
+
 bool mux_handshake_enqueue_hello(
 	struct mux_session *ss, const int msgid, const bool include_resume_seq)
 {
@@ -275,9 +285,14 @@ bool mux_handshake_enqueue_hello(
 		.reject_inbound = ss->conf.reject_inbound,
 		.lossymux = ss->conf.lossymux,
 		.has_session_id = ss->handshake.has_session_id,
-		.has_resume_seq = include_resume_seq,
 		.resume_seq = include_resume_seq ? ss->unacked.recv_seq : 0,
 	};
+	if (ss->handshake.identity_changed && !ss->handshake.has_session_id) {
+		free(ss->handshake.identity);
+		ss->handshake.identity = ss->handshake.next_identity;
+		ss->handshake.next_identity = NULL;
+		ss->handshake.identity_changed = false;
+	}
 	if (ss->handshake.identity != NULL) {
 		/* MUX_MAX_CLAIM_LEN, not the wire field's 255: only a claim within
 		 * it is guaranteed to marshal into the smallest frame (see
@@ -347,8 +362,8 @@ bool mux_handshake_enqueue_hello(
 static bool process_hello_server(
 	struct mux_session *ss, const struct proto_hello *restrict peer_hello)
 {
-	/* A ClientHello carrying a session_id is a resume attempt (presence is
-	 * the discriminant, not has_resume_seq, since resume_seq=0 is valid). */
+	/* A ClientHello carrying a session_id is a resume attempt; resume_seq=0
+	 * is valid and does not distinguish it from an initial hello. */
 	if (peer_hello->has_session_id && ss->callbacks.on_resume != NULL) {
 		/* The owner moves this transient session's transport onto the
 		 * matching session.  When it reports the handoff done, our transport
@@ -457,6 +472,12 @@ static bool process_hello_client(
 			" unacked=%zu",
 			peer_hello->resume_seq, ss->unacked.frames);
 	} else {
+		/* The ClientHello already offered the previous claim. Only a
+		 * confirmed resume may keep it; send a fresh hello on redial. */
+		if (ss->handshake.identity_changed) {
+			mux_session_reset(ss);
+			return false;
+		}
 		if (!handshake_client_fresh(ss, peer_hello)) {
 			return false;
 		}

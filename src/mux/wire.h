@@ -105,9 +105,8 @@ bool mux_wire_recv(
 	struct mux_session *ss, unsigned char *restrict buf,
 	size_t *restrict len);
 
-/* Return true when the TLS layer has data buffered that can be read by
- * mux_wire_recv without going back to the OS socket; always false for
- * plain-socket transports. */
+/* A TLS receive notification warrants another mux_wire_recv attempt. It may
+ * need socket I/O and may produce no plaintext. Always false for plain sockets. */
 bool mux_wire_has_pending(const struct mux_session *restrict ss);
 
 /* Free all pending send buffers and reset the receive ring. */

@@ -3,7 +3,7 @@
 
 /* wire_test.c - white-box tests for wire.c (TLS/plain socket I/O, send-buffer
  * staging/coalescing); wire.c #included, real frame.c and TLS backend linked,
- * real socketpairs used; no sibling collaborators mocked. */
+ * real socketpairs used. */
 
 #include "wire.h"
 
@@ -14,7 +14,27 @@
 #include "shim/tls.h"
 #endif
 #include "shim/util.h"
+
+#if WITH_TLS
+static bool wire_test_fail_recv;
+static unsigned int wire_test_failed_reads;
+
+static enum tls_error wire_test_tls_recv(
+	struct tls_connection *conn, void *restrict buf, size_t *restrict len)
+{
+	if (wire_test_fail_recv) {
+		wire_test_failed_reads++;
+		*len = 0;
+		return TLS_ERROR_SSL;
+	}
+	return tls_recv(conn, buf, len);
+}
+#define tls_recv wire_test_tls_recv
+#endif /* WITH_TLS */
 #include "wire.c"
+#if WITH_TLS
+#undef tls_recv
+#endif
 
 #include "os/socket.h"
 #include "utils/testing.h"
@@ -155,7 +175,7 @@ T_DECLARE_CASE(test_wire_send_plain_tcp_partial_then_blocked)
 	int fds[2];
 	struct frame_pool_ctx pool_ctx = { 0 };
 	/* Larger than any plausible socket send buffer; static to keep it off the
-	 * stack, zero-initialised (contents are irrelevant, nothing reads them). */
+	 * stack, zero-initialized (contents are irrelevant, nothing reads them). */
 	static unsigned char payload[1 << 20];
 
 	T_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
@@ -1267,6 +1287,31 @@ T_DECLARE_CASE(test_wire_recv_buffered_drain_push_error_fails)
 	T_EXPECT_EQ(n, (size_t)0);
 }
 
+/* A terminal error while draining the TLS backend ends this receive immediately. */
+T_DECLARE_CASE(test_wire_recv_buffered_fatal_drain_stops)
+{
+	struct wire_test_tls_pair p;
+	const bool opened = wire_test_tls_pair_open(&p);
+	unsigned char buf[16];
+	size_t n = sizeof(buf);
+	bool failed = false;
+	bool rx_closed = false;
+	wire_test_failed_reads = 0;
+	if (opened) {
+		wire_test_fail_recv = true;
+		p.srv.wire.tls_readable = true;
+		failed = !mux_wire_recv(&p.srv, buf, &n);
+		rx_closed = !p.srv.wire.rx_open;
+		wire_test_fail_recv = false;
+	}
+	wire_test_tls_pair_close(&p);
+	T_CHECK(opened);
+	T_EXPECT(failed);
+	T_EXPECT(rx_closed);
+	T_EXPECT_EQ(n, (size_t)0);
+	T_EXPECT_EQ(wire_test_failed_reads, 1u);
+}
+
 /* on_recv is only a hint: when the flag is set but the library has no
  * plaintext buffered, the receive falls through to the socket and returns the
  * newly arrived record instead of an empty read. */
@@ -2342,6 +2387,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_wire_recv_buffered_drains_plaintext_before_socket),
 	T_CASE(test_wire_recv_buffered_drain_push_blocked_keeps_tx_pending),
 	T_CASE(test_wire_recv_buffered_drain_push_error_fails),
+	T_CASE(test_wire_recv_buffered_fatal_drain_stops),
 	T_CASE(test_wire_recv_buffered_stale_readable_reads_socket),
 	T_CASE(test_wire_shutdown_retries_blocked_close_notify),
 	T_CASE(test_wire_recv_buffered_bare_fin_is_not_clean),

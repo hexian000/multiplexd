@@ -137,6 +137,22 @@ wire_recv_close_notify(struct mux_session *restrict ss, size_t *restrict len)
 	return perr == 0 || perr == EAGAIN;
 }
 
+/* A read may have produced outbound records. Keep EV_WRITE armed if the
+ * socket cannot take them yet. */
+static bool
+wire_recv_flush(struct mux_session *restrict ss, size_t *restrict len)
+{
+	const int perr = wire_cipher_push(ss);
+	if (perr == EAGAIN) {
+		ss->wire.tx_pending = true;
+	} else if (perr != 0) {
+		ss->wire.rx_open = false;
+		*len = 0;
+		return false;
+	}
+	return true;
+}
+
 /* Buffered transport receive: read ciphertext from the socket into @p buf, feed
  * it to the TLS library, and decrypt in place back into @p buf.  Also pushes any
  * ciphertext the library produced (e.g. handshake records). */
@@ -149,22 +165,24 @@ static bool wire_recv_buffered(
 		ss->wire.tls_readable = false;
 		size_t n = *len;
 		const enum tls_error err = tls_recv(ss->wire.tlsconn, buf, &n);
-		if (err == TLS_ERROR_ZERO_RETURN) {
-			return wire_recv_close_notify(ss, len);
-		}
-		if (err == TLS_ERROR_NONE && n > 0) {
-			*len = n;
-			LOGV_F("[fd:%d] tls_recv(drained): %zu bytes",
-			       ss->w_socket.fd, *len);
-			const int perr = wire_cipher_push(ss);
-			if (perr == EAGAIN) {
-				ss->wire.tx_pending = true;
-			} else if (perr != 0) {
-				ss->wire.rx_open = false;
-				*len = 0;
-				return false;
+		switch (err) {
+		case TLS_ERROR_NONE:
+			if (n > 0) {
+				*len = n;
+				LOGV_F("[fd:%d] tls_recv(drained): %zu bytes",
+				       ss->w_socket.fd, n);
+				return wire_recv_flush(ss, len);
 			}
-			return true;
+			break;
+		case TLS_ERROR_WANT_READ:
+		case TLS_ERROR_WANT_WRITE:
+			break;
+		case TLS_ERROR_ZERO_RETURN:
+			return wire_recv_close_notify(ss, len);
+		default:
+			ss->wire.rx_open = false;
+			*len = 0;
+			return false;
 		}
 	}
 	size_t clen = *len;
@@ -218,17 +236,7 @@ static bool wire_recv_buffered(
 		return false;
 	}
 	*len = n;
-	/* The handshake/recv may have produced outbound records (e.g. Finished);
-	 * push them and keep EV_WRITE armed if the socket could not take them. */
-	const int perr = wire_cipher_push(ss);
-	if (perr == EAGAIN) {
-		ss->wire.tx_pending = true;
-	} else if (perr != 0) {
-		ss->wire.rx_open = false;
-		*len = 0;
-		return false;
-	}
-	return true;
+	return wire_recv_flush(ss, len);
 }
 #endif /* WITH_TLS */
 

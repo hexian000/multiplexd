@@ -177,7 +177,7 @@ struct mux_session_counters {
 
 /* --- Mux configuration subset --- */
 
-/* Configuration snapshot copied from the caller at session creation. */
+/* Configuration snapshot copied at session creation and by mux_set_config(). */
 struct mux_session_config {
 	/* Maximum number of concurrent streams per session. */
 	int max_streams;
@@ -201,8 +201,9 @@ struct mux_session_config {
 	/* Seconds a suspended server session waits for the client to resume. */
 	int resume_timeout;
 
-	/* Maximum unacknowledged byte cap for the whole session (stored in frames;
-	 * the effective stall gate is session_window × MUX_WINDOW_UNIT bytes). */
+	/* Session send-stall threshold in MUX_WINDOW_UNIT (16384-byte) credit
+	 * units, based on retained unacknowledged payload bytes; independent of
+	 * unacked_memory_limit. */
 	int session_window;
 	/* Positive retained retransmit-log allocation budget in bytes (default
 	 * 64 MiB): frame objects at full capacity plus ring storage. Excludes
@@ -210,7 +211,8 @@ struct mux_session_config {
 	 * Exceeding it resets the session. Fixed at creation, including resume;
 	 * mux_set_config changes apply only to new sessions. */
 	size_t unacked_memory_limit;
-	/* Per-stream receive window size (stored in frames; config value in bytes). */
+	/* Per-stream receive window in MUX_WINDOW_UNIT (16384-byte) credit units;
+	 * the configuration file value is in bytes. */
 	int stream_window;
 
 	/* Maximum payload bytes per outbound frame, in [MUX_MIN_FRAME_PAYLOAD,
@@ -239,8 +241,8 @@ struct mux_session_config {
 	 * direction before a UDP flow is dropped.  Read by the flow owner, not by
 	 * the session. */
 	int lossymux_idle_timeout;
-	/* mux.lossymux.queue: datagrams queued awaiting transmission before a new
-	 * one is dropped. */
+	/* mux.lossymux.queue limits the total number of queued DATAGRAM and
+	 * FLOW-CLOSE frames. */
 	int lossymux_queue;
 
 	/* Send frames immediately without coalescing. */
@@ -348,19 +350,20 @@ void mux_shutdown(struct mux_session *ss);
 /**
  * @brief Start session I/O.
  * @param ss Target session.
- * @note Inbound sessions begin the handshake; outbound sessions (fd == -1) are
- * a no-op until mux_attach_fd() supplies a connected fd.
+ * @note Inbound sessions begin the handshake. Outbound sessions (fd == -1)
+ * begin I/O when the caller supplies a socket with mux_attach_fd().
  */
 void mux_start(struct mux_session *ss);
 
 /**
- * @brief Attach an already-connected fd to a client session.
+ * @brief Attach a connected or connecting socket to a client session.
  * @param ss Target session; valid from SESSION_INIT (initial connect),
  * SESSION_SUSPENDED (resume), or SESSION_CLOSED (reconnect after idle/timeout).
  * Transitions it to SESSION_CONNECT.
- * @param fd Connected socket; takes ownership.
- * @note The caller creates the socket, calls connect(), and sets TCP options
- * before passing @p fd here.
+ * @param fd Socket descriptor. The session takes ownership.
+ * @note The caller sets TCP options and calls connect() before handoff. A
+ * nonblocking connect may still be in progress (EINPROGRESS). The session
+ * waits for writability and checks the connection result before the handshake.
  */
 void mux_attach_fd(struct mux_session *ss, int fd);
 
@@ -486,10 +489,28 @@ void mux_session_stats(
 /* --- Session mutators --- */
 
 /**
- * @brief Replace the session's configuration snapshot (config reload).
+ * @brief Copy configuration and apply supported settings to the live session.
  * @param ss Target session.
- * @param[in] conf New config. A pure value replace; to swap the TLS context
- * used for outbound reconnects, use mux_set_tlsctx() separately.
+ * @param[in] conf New config; copied before returning.
+ *
+ * Updates stream/session windows immediately, waking a window-stalled sender
+ * when the enlarged session window permits progress. Switching either window
+ * from manual to automatic resets it to the initial floor; the stream switch
+ * also seeds the estimator. Already-automatic windows retain learned values
+ * (with the session floor enforced).
+ *
+ * Restarts or stops inactivity/keepalive timers on established sessions,
+ * reapplies the socket send timeout and userspace send watchdog, and refreshes
+ * idle closing according to live eligibility. Restarts or disables an active
+ * connect/handshake deadline; running resume and graceful-close deadlines stay.
+ * Their new configured values apply when those deadlines are next armed.
+ * Other settings read from the snapshot take effect on their next use.
+ *
+ * max_frame_payload, unacked_memory_limit and the session receive readahead
+ * remain fixed at session creation. Handshake offers are not renegotiated by
+ * this call, and an existing TLS connection keeps its socket-offload mode.
+ * To swap the TLS context used for outbound reconnects, use mux_set_tlsctx()
+ * separately.
  */
 void mux_set_config(
 	struct mux_session *ss, const struct mux_session_config *restrict conf);
@@ -536,7 +557,7 @@ enum mux_event {
 	MUX_EVENT_LOST,
 	/* An established transport was lost and the session is now
 	 * SESSION_SUSPENDED.  Resume-capable callers may wait for a peer
-	 * reconnect or attach a new connected fd with mux_attach_fd(). */
+	 * reconnect or supply a new socket with mux_attach_fd(). */
 	MUX_EVENT_SUSPENDED,
 	/* Suspended session finished the resume handshake. */
 	MUX_EVENT_RESUMED,
@@ -747,8 +768,9 @@ bool mux_dgram_ready(const struct mux_session *ss);
  * @param buf Datagram payload; copied.
  * @param len Payload length.
  * @return true when queued; false when dropped (counted as such): lossymux is
- * not ready, @p len exceeds the session's frame payload, the send queue holds
- * mux_session_config::lossymux_queue datagrams already, or allocation failed.
+ * not ready, @p len exceeds the session's frame payload, queued DATAGRAM and
+ * FLOW-CLOSE frames have reached mux_session_config::lossymux_queue in total,
+ * or allocation failed.
  * @note A queued datagram may still be dropped if the transport is lost
  * before it is written.
  */

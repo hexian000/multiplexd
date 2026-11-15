@@ -273,30 +273,40 @@ T_DECLARE_CASE(test_estimator_initial_samples_saturate)
  * life, freezing the estimator at its last window. */
 T_DECLARE_CASE(test_estimator_abandons_unanswered_probe)
 {
-	struct mux_session ss = make_session();
-	const int_fast64_t now = MUX_PING_PROBE_TIMEOUT_NS + 1;
+	for (size_t i = 0; i < 2; i++) {
+		struct mux_session ss = make_session();
+		const int_fast64_t now = MUX_PING_PROBE_TIMEOUT_NS + 1;
+		struct estimator_dir_ctx *const selected =
+			i == 0 ? &ss.estimator.rx : &ss.estimator.tx;
+		struct estimator_dir_ctx *const other =
+			i == 0 ? &ss.estimator.tx : &ss.estimator.rx;
 
-	estimator_test_reset();
-	set_clock_sequence(&now, 1);
-	/* Both directions in TRACK so the 1 s floor applies to the new cycle. */
-	ss.estimator.rx.phase = ESTIMATOR_TRACK;
-	ss.estimator.tx.phase = ESTIMATOR_TRACK;
-	ss.estimator.ping_in_flight = true;
-	ss.estimator.last_probe_ns = 1;
-	ss.estimator.rx.sample = 15;
-	ss.estimator.tx.sample = 25;
+		estimator_test_reset();
+		set_clock_sequence(&now, 1);
+		/* Both directions in TRACK so the 1 s floor applies to the new cycle. */
+		ss.estimator.rx.phase = ESTIMATOR_TRACK;
+		ss.estimator.tx.phase = ESTIMATOR_TRACK;
+		ss.estimator.ping_in_flight = true;
+		ss.estimator.last_probe_ns = 1;
+		ss.estimator.rx.sample = 15;
+		ss.estimator.tx.sample = 25;
 
-	mux_estimator_add(&ss, 40000);
+		if (i == 0) {
+			mux_estimator_add(&ss, 40000);
+		} else {
+			mux_estimator_add_acked(&ss, 40000);
+		}
 
-	/* The stale cycle is abandoned and a fresh probe goes out. */
-	T_EXPECT_EQ(g_send_oob_calls, 1);
-	T_EXPECT_EQ(g_last_oob_extra, (uint_fast8_t)MUX_CTRL_PING);
-	T_EXPECT(ss.estimator.ping_in_flight);
-	T_EXPECT_EQ(ss.estimator.last_probe_ns, now);
-	/* Samples from the abandoned cycle have no RTT to pair with, so the new
-	 * cycle starts from this call's bytes alone. */
-	T_EXPECT_EQ(ss.estimator.rx.sample, (size_t)40000);
-	T_EXPECT_EQ(ss.estimator.tx.sample, (size_t)0);
+		/* The stale cycle is abandoned and a fresh probe goes out. */
+		T_EXPECT_EQ(g_send_oob_calls, 1);
+		T_EXPECT_EQ(g_last_oob_extra, (uint_fast8_t)MUX_CTRL_PING);
+		T_EXPECT(ss.estimator.ping_in_flight);
+		T_EXPECT_EQ(ss.estimator.last_probe_ns, now);
+		/* Samples from the abandoned cycle have no RTT to pair with, so the new
+		 * cycle starts from this call's bytes alone. */
+		T_EXPECT_EQ(selected->sample, (size_t)40000);
+		T_EXPECT_EQ(other->sample, (size_t)0);
+	}
 }
 
 T_DECLARE_CASE(test_estimator_add_starts_cycle_after_rate_limit)

@@ -71,6 +71,7 @@ static int g_session_initiate_shutdown_calls;
 /* When set, mux_session_send_ctrl() fails as on frame-pool OOM. */
 static bool g_send_ctrl_fail;
 static int g_abort_unopened_calls;
+static bool g_abort_stops_session;
 /* Stream ids in the order mux_stream_mark_syn_sent() saw them. */
 static uint_least16_t g_syn_ids[4];
 
@@ -97,6 +98,7 @@ static void sched_test_reset(void)
 	g_session_initiate_shutdown_calls = 0;
 	g_send_ctrl_fail = false;
 	g_abort_unopened_calls = 0;
+	g_abort_stops_session = false;
 	memset(g_syn_ids, 0, sizeof(g_syn_ids));
 }
 
@@ -131,7 +133,7 @@ void mux_session_notify(struct mux_session *restrict ss)
 }
 
 /* Models mux_wire_sendbuf_push()'s effect on an occupied sendbuf without
- * materialising the frame: it packs onto the open staging tail or is appended
+ * materializing the frame: it packs onto the open staging tail or is appended
  * by reference as the new one, so the tail is open for packing either way. */
 static void sched_test_model_sendbuf_push(struct mux_session *restrict ss)
 {
@@ -232,6 +234,9 @@ void mux_stream_abort_unopened(struct mux_stream *s)
 	g_abort_unopened_calls++;
 	s->state = STREAM_CLOSED;
 	s->session->sched.num_closed++;
+	if (g_abort_stops_session) {
+		s->session->state = SESSION_CLOSING;
+	}
 }
 
 void mux_session_emit_ack(struct mux_session *restrict ss)
@@ -252,7 +257,7 @@ void mux_session_initiate_shutdown(struct mux_session *ss)
 	g_session_initiate_shutdown_calls++;
 }
 
-/* Initialise in place: mux_session embeds self-pointers (timer .data), so a
+/* Initialize in place: mux_session embeds self-pointers (timer .data), so a
  * by-value return would leave them dangling at the caller's copy. */
 static void make_session(struct mux_session *restrict ss)
 {
@@ -941,6 +946,33 @@ T_DECLARE_CASE(test_sched_drain_lp_syn_oom_aborts_unopened)
 	T_EXPECT_EQ(g_abort_unopened_calls, 1);
 	T_EXPECT_EQ(g_mark_syn_sent_calls, 0);
 	T_EXPECT_EQ(stream.state, (enum stream_state)STREAM_CLOSED);
+}
+
+T_DECLARE_CASE(test_sched_drain_lp_stops_after_abort_callback)
+{
+	static struct mux_session ss;
+	T_CALL_SUBCASE(make_case_session, &ss);
+	struct mux_stream first = {
+		.id = 11,
+		.state = STREAM_INIT,
+		.session = &ss,
+	};
+	struct mux_stream next = {
+		.id = 13,
+		.state = STREAM_INIT,
+		.session = &ss,
+	};
+	sched_test_reset();
+	g_send_ctrl_fail = true;
+	g_abort_stops_session = true;
+	sched_lp_enqueue(&ss, &first);
+	sched_lp_enqueue(&ss, &next);
+	mux_sched_drain_lp(&ss);
+	T_EXPECT_EQ(g_send_ctrl_calls, 1);
+	T_EXPECT_EQ(g_abort_unopened_calls, 1);
+	T_EXPECT(ss.sched.lp_head == &next);
+	T_EXPECT_EQ(next.state, (enum stream_state)STREAM_INIT);
+	cleanup_session(&ss);
 }
 
 T_DECLARE_CASE(test_sched_drain_lp_sends_syn_for_init_stream)
@@ -1800,6 +1832,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_sched_send_ctrl_flags_oom_rearms_stream),
 	T_CASE(test_sched_send_ctrl_flags_oom_retries_next_tick),
 	T_CASE(test_sched_drain_lp_syn_oom_aborts_unopened),
+	T_CASE(test_sched_drain_lp_stops_after_abort_callback),
 	T_CASE(test_sched_drain_lp_sends_syn_for_init_stream),
 	T_CASE(test_sched_drain_lp_defers_syn_behind_partial_write_in_order),
 	T_CASE(test_sched_drain_lp_batches_syn_after_by_reference_push),
