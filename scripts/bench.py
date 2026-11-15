@@ -25,12 +25,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Set, TextIO, Tuple, Union
 
-# Sibling script, same scripts/ directory (Python puts a script's own directory
-# on sys.path[0]): reuse its builtin RSA-4096 pair instead of a third copy of
-# the same PEM data (the first two are smoke_test.py's own BUILTIN_CERT_PEM/
-# KEY_PEM doc comment and src/tlsutil_test.c's embedded fixture).
-from smoke_test import (BUILTIN_CERT_PEM, BUILTIN_KEY_PEM, api_request,
-                        build_has_tls, parse_stats)
+from smoke_test import api_request, build_has_tls, ensure_certificates, parse_stats
 
 ROOT = Path.cwd().resolve()
 DEFAULT_BUILD_DIR = ROOT / "build"
@@ -265,7 +260,7 @@ def run_owned_benchmark(command: Sequence[str], cwd: Path, *,
                 signal.signal(signum, signal.SIG_IGN)
             if proc is not None:
                 # The session/process group was created by this Popen. No
-                # process-name or port-owner lookup is used for signalling.
+                # process-name or port-owner lookup is used for signaling.
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
                 except ProcessLookupError:
@@ -299,10 +294,10 @@ class Scenario:
 @dataclass(frozen=True)
 class ResourceUsage:
     name: str
-    cpu_percent: float
+    cpu_percent: Optional[float]
     real_seconds: float
-    user_seconds: float
-    sys_seconds: float
+    user_seconds: Optional[float]
+    sys_seconds: Optional[float]
     peak_rss_bytes: int
     runnable_wait_seconds: Optional[float] = None
 
@@ -366,7 +361,7 @@ def read_proc_cpu_ticks(pid: int) -> Optional[tuple[int, int]]:
             data = handle.read()
     except OSError:
         return None
-    # The comm field (field 2) is parenthesised and may contain spaces, so
+    # The comm field (field 2) is parenthesized and may contain spaces, so
     # split after the final ')'. fields[0] is then field 3 (state).
     rparen = data.rfind(")")
     if rparen < 0:
@@ -458,7 +453,7 @@ class ProcSampler:
             start = self._start_ticks.get(name)
             end = self._end_ticks.get(name)
             if start is None or end is None:
-                user_seconds = sys_seconds = cpu_percent = 0.0
+                user_seconds = sys_seconds = cpu_percent = None
             else:
                 user_seconds = (end[0] - start[0]) / CLK_TCK
                 sys_seconds = (end[1] - start[1]) / CLK_TCK
@@ -499,6 +494,12 @@ def resolve_path(base: Path, value: str) -> Path:
     if not path.is_absolute():
         path = base / path
     return path.resolve()
+
+
+def check_report_paths(markdown: Path, json_path: Path) -> None:
+    if (markdown.resolve() == json_path.resolve()
+            or (markdown.exists() and json_path.exists() and markdown.samefile(json_path))):
+        raise SystemExit("Markdown and JSON reports must have distinct output paths")
 
 
 def parse_cmake_cache(cache_path: Path) -> Dict[str, str]:
@@ -671,24 +672,6 @@ def write_config(path: Path, payload: Dict[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=4) + "\n", encoding="utf-8")
 
 
-def ensure_certificates(runtime_dir: Path) -> None:
-    # Always the same builtin RSA-4096 pair ctest's tlsutil_test.c fixture
-    # uses, for both peers via mutual pinning: --gencerts would both spawn the
-    # binary just to key-generate on every fresh runtime_dir, and is
-    # OpenSSL-only (GENCERTS_SOURCES is empty for mbedTLS/no-TLS builds), so a
-    # backend-agnostic benchmark needs a backend-agnostic certificate anyway.
-    # Skip only a complete set: a key left missing by an interrupted write
-    # would otherwise never be regenerated.
-    if all((runtime_dir / ("%s-%s.pem" % (role, kind))).exists()
-           for role in ("server", "client") for kind in ("cert", "key")):
-        return
-    for role in ("server", "client"):
-        (runtime_dir / ("%s-cert.pem" % role)).write_text(
-            BUILTIN_CERT_PEM, encoding="utf-8")
-        (runtime_dir / ("%s-key.pem" % role)).write_text(
-            BUILTIN_KEY_PEM, encoding="utf-8")
-
-
 def prepare_runtime_assets(
         runtime_dir: Path,
         *,
@@ -706,13 +689,14 @@ def prepare_runtime_assets(
         ensure_certificates(runtime_dir)
     server_config_path = runtime_dir / "server.json"
     client_config_path = runtime_dir / "client.json"
-    write_config(server_config_path, build_server_config(use_tls=use_tls, window=window, max_frame_size=max_frame_size,
-                 ciphersuites=ciphersuites, socket_offload=socket_offload, kernel_offload=kernel_offload))
-    write_config(client_config_path, build_client_config(use_tls=use_tls, tunnels=tunnels, window=window,
-                 max_frame_size=max_frame_size, ciphersuites=ciphersuites, socket_offload=socket_offload, kernel_offload=kernel_offload))
+    server_config = build_server_config(
+        use_tls=use_tls, window=window, max_frame_size=max_frame_size,
+        ciphersuites=ciphersuites, socket_offload=socket_offload, kernel_offload=kernel_offload)
+    client_config = build_client_config(
+        use_tls=use_tls, tunnels=tunnels, window=window, max_frame_size=max_frame_size,
+        ciphersuites=ciphersuites, socket_offload=socket_offload, kernel_offload=kernel_offload)
     if h2mux:
-        for path in (server_config_path, client_config_path):
-            config = json.loads(path.read_text())
+        for config in (server_config, client_config):
             config["type"] = "application/x-tlswrapper-config; version=4"
             config["mux_protocol"] = "h2mux"
             if "tls" in config:
@@ -722,7 +706,8 @@ def prepare_runtime_assets(
             config["mux"].pop("tcp", None)
             for key in ("ciphersuites", "socket_offload", "kernel_offload"):
                 config.get("tls", {}).pop(key, None)
-            write_config(path, config)
+    write_config(server_config_path, server_config)
+    write_config(client_config_path, client_config)
     return server_config_path, client_config_path
 
 
@@ -1162,25 +1147,37 @@ def measurement_view(report: Dict[str, object], scenario: Scenario, warmup: int)
     if end <= start:
         raise ValueError("receiver measurement windows do not overlap")
 
-    def integral(source: Sequence[tuple[float, float, float]], left: float, right: float) -> float:
-        covered = sum(max(0, min(b, right) - max(a, left)) for a, b, _ in source)
-        if covered < right - left - 0.01:
-            raise ValueError("receiver intervals contain an uncovered time gap")
-        return sum(rate * max(0, min(b, right) - max(a, left)) for a, b, rate in source)
-
-    selected, weights = [], []
-    cursor = start
-    while cursor < end - 1e-9:
-        stop = min(cursor + 1, end)
-        seconds = stop - cursor
-        bits = sum(integral(source, cursor, stop) for source in sources)
-        selected.append({"sum": {"start": cursor, "end": stop, "seconds": seconds},
-                         "streams": [{"bits_per_second": bits / seconds}]})
-        weights.append(seconds)
-        cursor = stop
     seconds = end - start
-    sent = integral(remote, start, end) / seconds if remote else 0
-    received = integral(local, start, end) / seconds if local else 0
+    bins = math.ceil(seconds - 1e-9)
+    weights = [min(1.0, end - (start + i)) for i in range(bins)]
+    interval_bits = [0.0] * bins
+
+    def accumulate(source: Sequence[tuple[float, float, float]], include: bool) -> float:
+        # Each chronological receiver interval contributes only to the seconds
+        # it intersects. Retain its entire clipped span for the direction total.
+        coverage = [0.0] * bins if include else []
+        total_bits = total_covered = 0.0
+        for a, b, rate in source:
+            left, right = max(a, start), min(b, end)
+            if right <= left:
+                continue
+            total_bits += (right - left) * rate
+            total_covered += right - left
+            if include:
+                for i in range(int(left - start), min(bins, math.ceil(right - start))):
+                    overlap = min(right, start + i + 1) - max(left, start + i)
+                    coverage[i] += overlap
+                    interval_bits[i] += overlap * rate
+        if (source and total_covered < seconds - 0.01
+                or any(covered < weight - 0.01 for covered, weight in zip(coverage, weights))):
+            raise ValueError("receiver intervals contain an uncovered time gap")
+        return total_bits / seconds
+
+    sent = accumulate(remote, scenario.name != "downlink")
+    received = accumulate(local, scenario.name != "uplink")
+    selected = [{"sum": {"start": start + i, "end": min(start + i + 1, end), "seconds": weight},
+                 "streams": [{"bits_per_second": bits / weight}]}
+                for i, (weight, bits) in enumerate(zip(weights, interval_bits))]
     result = dict(report)
     result["intervals"] = selected
     result["_interval_weights"] = weights
@@ -1530,7 +1527,7 @@ def render_markdown_report(
 
     lines.extend(["", "## Resource Usage", ""])
     lines.append(
-        "CPU is average utilisation over the scenario "
+        "CPU is average utilization over the scenario "
         "(100%% = one core); Real is the scenario wall-clock, User/Sys the "
         "process CPU time (utime/stime from /proc/<pid>/stat, all threads); "
         "RSS is the peak resident set size sampled every %.0f ms from /proc."
@@ -1542,14 +1539,14 @@ def render_markdown_report(
     for result in results:
         for usage in result.resource_usage:
             lines.append(
-                "| %s | %s | %.1f%% | %.2f s | %.2f s | %.2f s | %s |"
+                "| %s | %s | %s | %.2f s | %s | %s | %s |"
                 % (
                     result.scenario.label,
                     usage.name,
-                    usage.cpu_percent,
+                    "n/a" if usage.cpu_percent is None else "%.1f%%" % usage.cpu_percent,
                     usage.real_seconds,
-                    usage.user_seconds,
-                    usage.sys_seconds,
+                    "n/a" if usage.user_seconds is None else "%.2f s" % usage.user_seconds,
+                    "n/a" if usage.sys_seconds is None else "%.2f s" % usage.sys_seconds,
                     format_bytes(usage.peak_rss_bytes),
                 )
             )
@@ -1690,6 +1687,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     ensure_project_root(ROOT)
+    output_path = resolve_path(ROOT, args.output) if args.output else DEFAULT_OUTPUT
+    json_path = resolve_path(ROOT, args.report_json) if args.report_json else None
+    if json_path is not None:
+        check_report_paths(output_path, json_path)
     maybe_reexec_in_netns(args.netem_delay)
     iperf3 = ensure_tool(args.iperf3)
     build_dir = resolve_path(ROOT, args.build_dir)
@@ -1741,9 +1742,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.startup_wait,
         scenario_count=len(selected_scenarios),
     )
-
-    output_path = resolve_path(
-        ROOT, args.output) if args.output else DEFAULT_OUTPUT
 
     results: List[ScenarioResult] = []
     server_proc: Optional[subprocess.Popen[str]] = None
@@ -1839,29 +1837,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             sampler.start()
             try:
-                if len(commands) == 1:
-                    reports = [
-                        run_json_command(
-                            commands[0],
-                            cwd=ROOT,
-                            log_path=log_paths[0],
-                            stderr_path=stderr_paths[0],
-                            timeout_seconds=command_timeout_seconds,
-                        )
-                    ]
-                else:
-                    reports = [
-                        run_json_command(
-                            command,
-                            cwd=ROOT,
-                            log_path=log_path,
-                            stderr_path=stderr_path,
-                            timeout_seconds=command_timeout_seconds,
-                        )
-                        for command, log_path, stderr_path in zip(
-                            commands, log_paths, stderr_paths
-                        )
-                    ]
+                reports = [
+                    run_json_command(
+                        command,
+                        cwd=ROOT,
+                        log_path=log_path,
+                        stderr_path=stderr_path,
+                        timeout_seconds=command_timeout_seconds,
+                    )
+                    for command, log_path, stderr_path in zip(
+                        commands, log_paths, stderr_paths
+                    )
+                ]
             finally:
                 sampler.stop()
             for service in services:
@@ -1895,7 +1882,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # a daemon may have exited while the final result was assembled.
         for service in services:
             ensure_process_alive(service.proc, service.name, service.log_path)
-        if args.report_json and shutil.which("ss"):
+        if json_path is not None and shutil.which("ss"):
             transport_diagnostics = subprocess.run(
                 ["ss", "-tin", "( sport = :8443 or dport = :8443 )"],
                 capture_output=True, text=True, timeout=5).stdout
@@ -1934,7 +1921,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report += "\nWarmup: %d omitted seconds per scenario. CPU measurements include warmup.\n" % args.warmup
     report += "CPU layout (server,client,iperf server,iperf client): %s.\n" % (args.cpus or "unpinned")
     output_path.write_text(report, encoding="utf-8")
-    if args.report_json:
+    if json_path is not None:
         pressure_end = read_pressure()
         elapsed = time.monotonic() - measurement_started
         payload = {
@@ -1950,7 +1937,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }
         # Paths need strings for portable, archival JSON; raw iperf files remain
         # adjacent and are never overwritten by another trial.
-        resolve_path(ROOT, args.report_json).write_text(json.dumps(payload, default=str, indent=2) + "\n")
+        json_path.write_text(json.dumps(payload, default=str, indent=2) + "\n")
     log("wrote %s" % output_path)
     return 0
 
@@ -1972,9 +1959,11 @@ def summarize_trials(trials: Sequence[Dict[str, object]]) -> Dict[str, object]:
         if not math.isfinite(deviation) or deviation < 0:
             raise ValueError("invalid interval standard deviation")
         usage = trial["resource_usage"]
-        cpu = sum(p["user_seconds"] + p["sys_seconds"] for p in usage)
-        if len(usage) == 2 and cpu > 0 and trial["transferred_bytes"] > 0:
-            efficiencies.append(trial["transferred_bytes"] * 8 / 1e9 / cpu)
+        if len(usage) == 2 and all(p.get("user_seconds") is not None and
+                                   p.get("sys_seconds") is not None for p in usage):
+            cpu = sum(p["user_seconds"] + p["sys_seconds"] for p in usage)
+            if cpu > 0 and trial["transferred_bytes"] > 0:
+                efficiencies.append(trial["transferred_bytes"] * 8 / 1e9 / cpu)
         for process in usage:
             if process.get("runnable_wait_seconds") is not None:
                 waits.append(process["runnable_wait_seconds"] / process["real_seconds"])
@@ -2155,15 +2144,17 @@ def compare_main(argv: Optional[Sequence[str]] = None) -> int:
     scenarios = args.scenarios.split(",")
     if len(set(scenarios)) != len(scenarios) or not set(scenarios) <= {s.name for s in SCENARIOS}:
         parser.error("--scenarios must name distinct known scenarios")
-    cpus = parse_cpu_set(args.cpus) if args.cpus else select_cpus()
-    cpu_text = ",".join(map(str, cpus))
     build = resolve_path(ROOT, args.build_dir)
     h2 = resolve_path(ROOT, args.h2mux_binary)
     mbed = resolve_path(ROOT, args.mbed_build_dir)
     output = resolve_path(ROOT, args.output) if args.output else build / "comparison.md"
+    json_path = output.with_suffix(".json")
+    check_report_paths(output, json_path)
+    cpus = parse_cpu_set(args.cpus) if args.cpus else select_cpus()
+    cpu_text = ",".join(map(str, cpus))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.unlink(missing_ok=True)
-    output.with_suffix(".json").unlink(missing_ok=True)
+    json_path.unlink(missing_ok=True)
     run_dir = output.parent / ("compare-%s-%d" % (time.strftime("%Y%m%d-%H%M%S"), time.time_ns() % 1000000000))
     run_dir.mkdir()
     # A variant is its build directory, optional h2mux binary, and native knobs.
@@ -2243,7 +2234,7 @@ def compare_main(argv: Optional[Sequence[str]] = None) -> int:
         payload["status"] = "failed"
         payload["error"] = str(exc) or "interrupted"
     finally:
-        output.with_suffix(".json").write_text(json.dumps(payload, indent=2) + "\n")
+        json_path.write_text(json.dumps(payload, indent=2) + "\n")
         output.write_text(compare_report(payload))
         print("Comparison %s: %s" % (payload["status"], output), flush=True)
     return 0 if payload["status"] == "stable" else 2 if payload["status"] == "unstable" else 1

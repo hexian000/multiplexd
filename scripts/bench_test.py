@@ -26,6 +26,7 @@ from unittest import mock
 
 import bench
 import gprof
+from smoke_test import BUILTIN_CERT_PEM, BUILTIN_KEY_PEM
 
 # Seconds a fake iperf3 run takes on the fake clock.
 SCENARIO_SECONDS = 1.0
@@ -254,6 +255,74 @@ def _bidir_report() -> Dict[str, object]:
              "sum": {"bits_per_second": 400_000_000}},
         ],
     }
+
+
+class RuntimeAssetsTests(unittest.TestCase):
+    def test_interrupted_fixture_generation_can_be_retried(self) -> None:
+        scratch = pathlib.Path("build/tmp")
+        scratch.mkdir(parents=True, exist_ok=True)
+        write_text = pathlib.Path.write_text
+
+        def fail_last_key(path, content, **kwargs):
+            if path.name == "client-key.pem":
+                write_text(path, content[:8], **kwargs)
+                raise OSError("fixture write interrupted")
+            return write_text(path, content, **kwargs)
+
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            runtime = pathlib.Path(directory)
+            with mock.patch.object(pathlib.Path, "write_text", fail_last_key):
+                with self.assertRaisesRegex(OSError, "fixture write interrupted"):
+                    bench.ensure_certificates(runtime)
+            self.assertFalse((runtime / "client-key.pem").exists())
+            bench.ensure_certificates(runtime)
+            for role in ("server", "client"):
+                self.assertEqual((runtime / (role + "-key.pem")).read_text(), BUILTIN_KEY_PEM)
+                self.assertEqual((runtime / (role + "-cert.pem")).read_text(), BUILTIN_CERT_PEM)
+
+    def test_configs_are_final_before_their_single_write(self) -> None:
+        scratch = pathlib.Path("build/tmp")
+        scratch.mkdir(parents=True, exist_ok=True)
+        for use_tls in (False, True):
+            for h2mux in (False, True):
+                with self.subTest(use_tls=use_tls, h2mux=h2mux), \
+                        tempfile.TemporaryDirectory(dir=scratch) as temp_dir:
+                    runtime_dir = pathlib.Path(temp_dir)
+                    with mock.patch.object(bench, "write_config", wraps=bench.write_config) as write, \
+                            mock.patch.object(pathlib.Path, "read_text",
+                                              side_effect=AssertionError("config reread")):
+                        paths = bench.prepare_runtime_assets(
+                            runtime_dir, use_tls=use_tls, h2mux=h2mux,
+                            tunnels=3, window=17, max_frame_size=4096,
+                            ciphersuites="TLS_AES_128_GCM_SHA256",
+                            socket_offload=False, kernel_offload=True)
+                    self.assertEqual(write.call_count, 2)
+                    self.assertEqual([call.args[0] for call in write.call_args_list], list(paths))
+                    configs = [bench.json.loads(path.read_text()) for path in paths]
+                    for config in configs:
+                        self.assertEqual(config["mux"]["session_window"], 17)
+                        self.assertEqual(config["mux"]["stream_window"], 17)
+                        self.assertEqual(config["mux"]["max_frame_size"], 4096)
+                        self.assertEqual("tls" in config, use_tls)
+                        if h2mux:
+                            self.assertEqual(config["type"], "application/x-tlswrapper-config; version=4")
+                            self.assertEqual(config["mux_protocol"], "h2mux")
+                            self.assertNotIn("tcp", config["mux"])
+                        else:
+                            self.assertNotIn("mux_protocol", config)
+                            self.assertEqual(config["mux"]["tcp"], {"notsent_lowat": 0})
+                        if use_tls:
+                            tls = config["tls"]
+                            if h2mux:
+                                self.assertEqual(tls["sni"], "test.example")
+                                for key in ("ciphersuites", "socket_offload", "kernel_offload"):
+                                    self.assertNotIn(key, tls)
+                            else:
+                                self.assertEqual(tls["ciphersuites"], "TLS_AES_128_GCM_SHA256")
+                                self.assertFalse(tls["socket_offload"])
+                                self.assertTrue(tls["kernel_offload"])
+                    self.assertEqual(len(configs[1]["identity"]["mux_connect"]), 3)
+                    self.assertEqual((runtime_dir / "server-cert.pem").exists(), use_tls)
 
 
 class BenchMeasurementTests(unittest.TestCase):
@@ -536,6 +605,45 @@ class BenchReadinessTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(bench, "log"))
             return bench.main(argv)
 
+    def test_reports_preserve_missing_and_zero_cpu_samples(self) -> None:
+        self.session_steps = [(0.0, 2)]
+        output = self.build_dir / "measurement.json"
+        for start, end in ((None, (5, 1)), ((5, 1), None), ((5, 1), (5, 1))):
+            with self.subTest(start=start, end=end):
+                sampler = bench.ProcSampler([("client", 1), ("server", 2)])
+                sampler._start_ticks.update(client=start, server=(0, 0))
+                sampler._end_ticks.update(client=end, server=(bench.CLK_TCK, 0))
+                sampler._end_time = 1.0
+                with mock.patch.object(_NullSampler, "results", side_effect=sampler.results), \
+                     mock.patch.object(bench, "received_bytes", return_value=1000), \
+                     mock.patch.object(bench.shutil, "which", side_effect=lambda name: None if name == "ss" else name):
+                    self.assertEqual(self._main("--scenario", "uplink", "--report-json", str(output)), 0)
+                result = bench.json.loads(output.read_text())["results"][0]
+                usage = result["resource_usage"][0]
+                missing = start is None or end is None
+                for field in ("cpu_percent", "user_seconds", "sys_seconds"):
+                    self.assertEqual(usage[field], None if missing else 0.0)
+                markdown = (self.build_dir / "bench.md").read_text()
+                self.assertIn("| client | n/a | 1.00 s | n/a | n/a |" if missing else
+                              "| client | 0.0% | 1.00 s | 0.00 s | 0.00 s |", markdown)
+                efficiency = bench.summarize_trials([result])["gbit_per_daemon_cpu_second"]
+                if missing:
+                    self.assertIsNone(efficiency)
+                else:
+                    self.assertEqual(efficiency, result["transferred_bytes"] * 8 / 1e9)
+
+    def test_report_alias_rejected_before_measurement(self) -> None:
+        self.session_steps = [(0.0, 2)]
+        output = self.build_dir / "bench.md"
+        output.write_text("previous report")
+        alias = self.build_dir / "also.json"
+        alias.symlink_to(output.name)
+        with mock.patch.object(bench.shutil, "which", side_effect=lambda name: None if name == "ss" else name), \
+             self.assertRaisesRegex(SystemExit, "distinct output paths"):
+            self._main("--report-json", str(alias))
+        self.assertEqual(self.processes, [])
+        self.assertEqual(output.read_text(), "previous report")
+
     def test_first_scenario_waits_for_a_tunnel_on_the_backoff_rung(
             self) -> None:
         # The second tunnel's first dials were refused, so it comes up on
@@ -545,6 +653,39 @@ class BenchReadinessTests(unittest.TestCase):
         self.assertEqual(len(self.sessions_at_scenario_start),
                          len(bench.SCENARIOS))
         self.assertEqual(min(self.sessions_at_scenario_start), 2)
+
+    def test_command_order_logs_and_sampler_cleanup(self) -> None:
+        self.session_steps = [(0.0, 2)]
+        for count in (1, 3):
+            for failure in ((None, 0) if count == 1 else (None, 0, count - 1)):
+                with self.subTest(count=count, failure=failure):
+                    commands = [["iperf-test", str(index)] for index in range(count)]
+                    error = RuntimeError("command failed")
+                    reports = [_iperf_report() for _ in commands]
+                    if failure is not None:
+                        reports[failure] = error
+                    with mock.patch.object(bench, "build_scenario_commands", return_value=commands), \
+                            mock.patch.object(self, "_run_json_command", side_effect=reports) as run, \
+                            mock.patch.object(_NullSampler, "stop") as stop:
+                        if failure is None:
+                            self.assertEqual(self._main("--scenario", "uplink"), 0)
+                        else:
+                            with self.assertRaises(RuntimeError) as raised:
+                                self._main("--scenario", "uplink")
+                            self.assertIs(raised.exception, error)
+                    stop.assert_called_once_with()
+                    expected = count if failure is None else failure + 1
+                    self.assertEqual(run.call_count, expected)
+                    for index, call in enumerate(run.call_args_list):
+                        self.assertEqual(call.args, (commands[index],))
+                        self.assertEqual(call.kwargs["cwd"], bench.ROOT)
+                        self.assertEqual(call.kwargs["log_path"],
+                                         self.build_dir.resolve() / ("iperf3-uplink-%02d.json" % (index + 1)))
+                        self.assertEqual(call.kwargs["stderr_path"],
+                                         self.build_dir.resolve() / ("iperf3-uplink-%02d.stderr" % (index + 1)))
+                        self.assertEqual(call.kwargs["timeout_seconds"],
+                                         bench.compute_command_timeout_seconds(
+                                             1, bench.parse_args([]).startup_wait))
 
     def test_scenario_after_a_dropped_tunnel_waits_for_its_return(
             self) -> None:
@@ -833,42 +974,32 @@ class CompareProcessIsolationTests(unittest.TestCase):
     def test_common_sampler_excludes_existing_same_executable(self) -> None:
         binary = self.root / "tlswrapper"
         binary.symlink_to(sys.executable)
-        service_code = (
-            "import os,time; start=time.process_time()\n"
-            "while time.process_time()-start < 0.6: pass\n"
-            "os.write(1,b'ready\\n'); os.read(0,1)\n")
-        child_code = (
-            "import os,time; os.read(0,1); start=time.process_time()\n"
-            "while time.process_time()-start < 0.15: pass\n"
-            "os.write(1,b'done\\n'); os.read(0,1)\n")
-        children = []
-        service = subprocess.Popen([str(binary), "-c", service_code],
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        self.addCleanup(self.cleanup_process, service)
-        self.assertTrue(select.select([service.stdout], [], [], 5)[0])
-        self.assertEqual(service.stdout.readline(), b"ready\n")
-        prior = sum(bench.read_proc_cpu_ticks(service.pid)) / bench.CLK_TCK
-        for _ in range(2):
-            child = subprocess.Popen([str(binary), "-c", child_code],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            self.addCleanup(self.cleanup_process, child)
-            children.append(child)
-        sampler = bench.ProcSampler([("h2mux %d" % i, proc.pid)
-                                     for i, proc in enumerate(children)])
-        sampler.start()
-        try:
-            for proc in children:
-                proc.stdin.write(b"x")
-                proc.stdin.flush()
-            for proc in children:
-                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
-                self.assertEqual(proc.stdout.readline(), b"done\n")
-        finally:
-            sampler.stop()
-        cpu = sum(p.user_seconds + p.sys_seconds for p in sampler.results())
-        self.assertGreater(cpu, 0)
-        self.assertLess(cpu, prior, "pre-existing service CPU entered this run")
-        self.assertIsNone(service.poll(), "existing service was signalled")
+
+        def start_process() -> subprocess.Popen:
+            proc = subprocess.Popen(
+                [str(binary), "-c", "import os; os.write(1,b'ready\\n'); os.read(0,1)"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.addCleanup(self.cleanup_process, proc)
+            self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+            self.assertEqual(proc.stdout.readline(), b"ready\n")
+            return proc
+
+        service = start_process()
+        server = start_process()
+        client = start_process()
+        sampler = bench.ProcSampler([("server", server.pid), ("client", client.pid)])
+        # Only the two owned PIDs have counters. Reading any other PID fails.
+        ticks = {server.pid: (20, 10), client.pid: (10, 20)}
+        with mock.patch.object(bench, "read_proc_cpu_ticks", side_effect=ticks.__getitem__):
+            sampler.start()
+            try:
+                ticks[server.pid] = (20 + bench.CLK_TCK, 10)
+                ticks[client.pid] = (10, 20 + 2 * bench.CLK_TCK)
+            finally:
+                sampler.stop()
+        self.assertEqual([(p.name, p.user_seconds, p.sys_seconds) for p in sampler.results()],
+                         [("server", 1.0, 0.0), ("client", 0.0, 2.0)])
+        self.assertIsNone(service.poll(), "existing service was signaled")
 
     def test_occupied_port_is_not_contacted_or_reclaimed(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -1035,7 +1166,6 @@ class SamplerCleanupTests(unittest.TestCase):
                                        side_effect=[service, first, last]), \
                      mock.patch.object(select, "select",
                                        return_value=([service.stdout], [], [])), \
-                     mock.patch.object(bench, "read_proc_cpu_ticks", return_value=(100, 0)), \
                      mock.patch.object(bench, "ProcSampler", return_value=sampler):
                     fixture.run(result)
                 self.assertEqual(result.failures, [])
@@ -1189,6 +1319,29 @@ class RepeatedMeasurementTests(unittest.TestCase):
         self.assertAlmostEqual(seconds, .8)
         self.assertEqual(bench.received_bytes(report), 200)
 
+    def test_alignment_visits_receiver_intervals_once(self) -> None:
+        class CountedSeries(list):
+            visits = 0
+
+            def __iter__(self):
+                for row in super().__iter__():
+                    self.visits += 1
+                    yield row
+
+        series = CountedSeries((i, i + 1, 2.0 * i) for i in range(3, 67))
+        with mock.patch.object(bench, "receiver_series", side_effect=[[], series]):
+            view = bench.measurement_view({"server_output_json": {}}, bench.SCENARIOS[0], 3)
+        self.assertEqual(bench.extract_interval_throughputs(view), [2.0 * i for i in range(3, 67)])
+        self.assertLessEqual(series.visits, len(series) + 2)
+
+    def test_alignment_rejects_per_second_and_cumulative_gaps(self) -> None:
+        for series in ([(3, 3.95, 1), (4, 5, 1), (4.9, 6, 1)],
+                       [(3, 3.994, 1), (4, 4.994, 1), (5, 6, 1)]):
+            with self.subTest(series=series), \
+                 mock.patch.object(bench, "receiver_series", side_effect=[[], series]), \
+                 self.assertRaisesRegex(ValueError, "uncovered time gap"):
+                bench.measurement_view({"server_output_json": {}}, bench.SCENARIOS[0], 3)
+
     def test_preflight_covers_every_port_the_common_configs_use(self) -> None:
         ports = _config_ports(bench.build_server_config(use_tls=False))
         ports |= _config_ports(bench.build_client_config(use_tls=False))
@@ -1270,6 +1423,14 @@ class ComparisonDriverTests(unittest.TestCase):
             return bench.compare_main(["--build-dir", str(self.build), "--h2mux-binary", str(self.h2),
                 "--freestanding", "--scenarios", "uplink", "--duration", "20", "--warmup", "3",
                 "--rounds", "4", "--output", str(self.output)])
+
+    def test_output_collision_preserves_previous_report(self) -> None:
+        self.output = self.output.with_suffix(".json")
+        self.output.write_text("previous report")
+        with self.assertRaisesRegex(SystemExit, "distinct output paths"):
+            self.run_comparison()
+        self.assertEqual(self.order, [])
+        self.assertEqual(self.output.read_text(), "previous report")
 
     def test_real_driver_alternates_adjacent_pairs_and_preserves_every_trial(self) -> None:
         self.assertEqual(self.run_comparison(), 0)

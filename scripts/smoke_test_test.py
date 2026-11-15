@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for smoke scenario isolation, load verification and start-up.
+"""Regression tests for smoke scenario isolation, load verification and startup.
 
 Most scenarios use fakes without a build. Relay regressions use real loopback
 TCP sockets to verify transport cancellation and half-close behavior.
@@ -138,7 +138,7 @@ class _Base(unittest.TestCase):
 
 class OnlyScopingTests(_Base):
     def test_unselected_topologies_are_not_started(self) -> None:
-        # A start-up failure in a topology --only left out must neither run
+        # A startup failure in a topology --only left out must neither run
         # its daemons nor gate the run.
         _FakeDaemons.start_ok = False
         suite = smoke_test.Suite(only={"dump_config"})
@@ -719,7 +719,7 @@ class TeardownTests(_Base):
         self.assertTrue(suite.results[0].gating_failure)
         self.assertIn("cannot stop", suite.results[0].detail)
 
-    def test_rejected_authentication_still_passes(self) -> None:
+    def test_rejected_authentication_requires_offline_health_status(self) -> None:
         def spawn(pair: _FakeDaemons) -> None:
             pair.server = mock.Mock()
             pair.server.poll.return_value = None
@@ -728,13 +728,26 @@ class TeardownTests(_Base):
 
         (self.log_dir / "psk-bad-server.log").write_text("authenticated with the key of")
         (self.log_dir / "idverify-bad-server.log").write_text("does not name it")
-        with mock.patch.object(_FakeDaemons, "spawn", spawn), \
-                mock.patch.object(smoke_test, "api_request", return_value=(503, "")):
-            suite = smoke_test.Suite(only={"psk_mismatch", "identity_verify_mismatch"})
-            self.run_all_topologies(suite)
-        self.assertEqual([(r.name, r.status) for r in suite.results],
-                         [("identity_verify_mismatch", "PASS"),
-                          ("psk_mismatch", "PASS")])
+        for status in (200, 400, 404, 500, 502, 503):
+            with self.subTest(status=status), \
+                    mock.patch.object(_FakeDaemons, "spawn", spawn), \
+                    mock.patch.object(smoke_test, "api_request",
+                                      return_value=(status, "")) as request:
+                suite = smoke_test.Suite(
+                    only={"psk_mismatch", "identity_verify_mismatch"})
+                self.run_all_topologies(suite)
+                expected = "PASS" if status == 503 else "FAIL"
+                self.assertEqual([(r.name, r.status) for r in suite.results],
+                                 [("identity_verify_mismatch", expected),
+                                  ("psk_mismatch", expected)])
+                self.assertEqual(request.call_count, 2)
+                for result in suite.results:
+                    if status == 503:
+                        self.assertIn("/healthy=503", result.detail)
+                    else:
+                        self.assertTrue(result.gating_failure)
+                        self.assertIn("/healthy returned %d" % status, result.detail)
+                        self.assertIn("expected 503", result.detail)
 
 
 class SocketBudgetTests(unittest.TestCase):
@@ -749,6 +762,51 @@ class SocketBudgetTests(unittest.TestCase):
 
     def advance(self, seconds: float) -> None:
         self.now += seconds
+
+    def test_udp_echo_uses_remaining_time_and_rejects_late_replies(self) -> None:
+        for receive_time in (0.03125, 0.0625, 0.125):
+            with self.subTest(receive_time=receive_time):
+                sock = mock.Mock()
+                sock.sendto.side_effect = lambda *_args: self.advance(0.0625)
+
+                def receive(_size: int) -> tuple:
+                    self.advance(receive_time)
+                    return b"echo", ("127.0.0.1", 1)
+
+                sock.recvfrom.side_effect = receive
+                with mock.patch.object(smoke_test.socket, "socket", return_value=sock):
+                    ok = smoke_test.udp_echo(1, b"echo", timeout=0.125)
+                self.assertEqual(ok, receive_time < 0.0625)
+                sock.settimeout.assert_called_with(0.0625)
+                sock.close.assert_called_once()
+
+    def test_udp_echo_skips_receive_when_send_uses_entire_budget(self) -> None:
+        sock = mock.Mock()
+        sock.sendto.side_effect = lambda *_args: self.advance(0.125)
+        sock.recvfrom.return_value = (b"echo", ("127.0.0.1", 1))
+        with mock.patch.object(smoke_test.socket, "socket", return_value=sock):
+            self.assertFalse(smoke_test.udp_echo(1, b"echo", timeout=0.125))
+        sock.recvfrom.assert_not_called()
+        sock.close.assert_called_once()
+
+    def test_udp_multiflow_rejects_last_reply_at_or_after_deadline(self) -> None:
+        for delay in (5.0, 5.125):
+            with self.subTest(delay=delay):
+                sock = mock.Mock()
+
+                def receive(_size: int) -> bytes:
+                    self.advance(delay)
+                    return sock.send.call_args.args[0]
+
+                sock.recv.side_effect = receive
+                with mock.patch.object(smoke_test.socket, "socket", return_value=sock), \
+                        mock.patch.object(smoke_test.select, "select",
+                                          return_value=([sock], [], [])):
+                    ok, detail = smoke_test.scen_udp_multiflow(
+                        [(1, b"")], smoke_test.random.Random(1), 1)
+                self.assertFalse(ok)
+                self.assertIn("1 UDP flows missing in round 0", detail)
+                sock.close.assert_called_once()
 
     def test_recv_caps_each_read_and_restores_timeout(self) -> None:
         for original in (None, 30.0, 0.25):
@@ -1524,7 +1582,7 @@ class ParallelSessionsTests(_Base):
 
 
 class GeneratorTests(_Base):
-    """The start-up work main() does before any topology."""
+    """The startup work main() does before any topology."""
 
     def setUp(self) -> None:
         super().setUp()

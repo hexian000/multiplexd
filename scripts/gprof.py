@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, TextIO
 
-from smoke_test import BUILTIN_CERT_PEM, BUILTIN_KEY_PEM
+from smoke_test import ensure_certificates
 
 
 ROOT = Path.cwd().resolve()
@@ -461,28 +461,14 @@ def cleanup_services(
         raise errors[0][1]
 
 
-def ensure_certificates(binary_path: Path, runtime_dir: Path) -> None:
-    # Use the same mutually pinned, backend-independent fixture as bench.py.
-    # Rewrite the whole set after an interrupted write to keep keys paired.
-    if all((runtime_dir / ("%s-%s.pem" % (role, kind))).is_file()
-           for role in ("server", "client") for kind in ("cert", "key")):
-        return
-    for role in ("server", "client"):
-        (runtime_dir / ("%s-cert.pem" % role)).write_text(
-            BUILTIN_CERT_PEM, encoding="utf-8")
-        (runtime_dir / ("%s-key.pem" % role)).write_text(
-            BUILTIN_KEY_PEM, encoding="utf-8")
-
-
 def prepare_runtime_assets(
-        binary_path: Path,
         runtime_dir: Path,
         *,
         use_tls: bool,
 ) -> tuple[Path, Path]:
     runtime_dir.mkdir(parents=True, exist_ok=True)
     if use_tls:
-        ensure_certificates(binary_path, runtime_dir)
+        ensure_certificates(runtime_dir)
     server_config_path = runtime_dir / "server.json"
     client_config_path = runtime_dir / "client.json"
     write_config(
@@ -502,10 +488,6 @@ def remove_stale_profile_data(profile_build_dir: Path) -> int:
         for path in sorted(profile_build_dir.glob(pattern)):
             path.unlink()
             removed += 1
-    for pattern in ("gmon.out", "gmon.out.*"):
-        for path in sorted(ROOT.glob(pattern)):
-            path.unlink()
-            removed += 1
     return removed
 
 
@@ -513,10 +495,6 @@ def collect_profile_files(profile_build_dir: Path) -> List[Path]:
     paths: List[Path] = []
     for pattern in ("server-gmon.*", "client-gmon.*", "gmon.out", "gmon.out.*"):
         for path in sorted(profile_build_dir.glob(pattern)):
-            if path.is_file():
-                paths.append(path)
-    for pattern in ("gmon.out", "gmon.out.*"):
-        for path in sorted(ROOT.glob(pattern)):
             if path.is_file():
                 paths.append(path)
     seen = set()
@@ -528,13 +506,6 @@ def collect_profile_files(profile_build_dir: Path) -> List[Path]:
         seen.add(resolved)
         unique_paths.append(resolved)
     return unique_paths
-
-
-def extract_benchmark_tail(output: str, line_count: int = 16) -> List[str]:
-    lines = [line.rstrip() for line in output.splitlines() if line.strip()]
-    if not lines:
-        return []
-    return lines[-line_count:]
 
 
 def run_benchmark(
@@ -978,7 +949,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if not args.skip_benchmark:
             server_config_path, client_config_path = prepare_runtime_assets(
-                binary_path,
                 profile_build_dir,
                 use_tls=args.tls,
             )

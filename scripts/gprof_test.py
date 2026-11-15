@@ -110,6 +110,23 @@ class MainTests(unittest.TestCase):
         self.assertIn("| work |", self.output.read_text())
         self.assertTrue((self.runtime / "gprof.txt").is_file())
 
+    def test_profile_collection_and_cleanup_stay_in_selected_directory(self):
+        checkout = self.runtime / "checkout"
+        checkout.mkdir()
+        unrelated = [checkout / name for name in ("gmon.out", "gmon.out.42")]
+        selected = [self.profile] + [
+            self.runtime / name for name in ("gmon.out.42", "client-gmon.3", "server-gmon.9")
+        ]
+        for path in unrelated + selected:
+            path.touch()
+        with mock.patch.object(gprof, "ROOT", checkout):
+            with self.subTest("collection"):
+                self.assertCountEqual(gprof.collect_profile_files(self.runtime), selected)
+            with self.subTest("cleanup"):
+                self.assertEqual(gprof.remove_stale_profile_data(self.runtime), len(selected))
+        self.assertTrue(all(path.exists() for path in unrelated))
+        self.assertFalse(any(path.exists() for path in selected))
+
     def test_offline_report_preserves_runtime_evidence(self):
         for saved_tls in (False, True):
             with self.subTest(saved_tls=saved_tls):
@@ -167,8 +184,10 @@ class MainTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(gprof.time, "sleep"))
         spawn = stack.enter_context(mock.patch.object(
             gprof.subprocess, "Popen", side_effect=processes))
-        run = stack.enter_context(mock.patch.object(
-            gprof, "run_benchmark", side_effect=benchmark))
+        run = None
+        if benchmark is not None:
+            run = stack.enter_context(mock.patch.object(
+                gprof, "run_benchmark", side_effect=benchmark))
         command = stack.enter_context(mock.patch.object(
             gprof, "run_command", return_value=subprocess.CompletedProcess(
                 [], 0, stdout=FlatProfileTests.profile())))
@@ -259,6 +278,57 @@ class MainTests(unittest.TestCase):
         self.assertNotIn("unknown", report)
         self.assertIn("successful traffic", report)
 
+    def test_rejected_client_preserves_reports_and_diagnostic_logs(self):
+        for status, warning_stream in ((7, None), (0, "stdout"), (0, "stderr")):
+            with self.subTest(status=status, warning_stream=warning_stream):
+                services = [mock.Mock(pid=100 + i) for i in range(3)]
+                for proc in services:
+                    proc.poll.return_value = None
+                client = BenchmarkProcessTests.process([status])
+                processes = iter([*services, client])
+                stdout = "partial throughput\n"
+                stderr = "client diagnostic\n"
+                if warning_stream == "stdout":
+                    stdout += "WARNING: incomplete measurement\n"
+                elif warning_stream == "stderr":
+                    stderr += "WARNING: incomplete measurement\n"
+
+                def spawn_client(*args, **kwargs):
+                    proc = next(processes)
+                    if proc is client:
+                        kwargs["stdout"].write(stdout)
+                        kwargs["stderr"].write(stderr)
+                    return proc
+
+                profile_text = self.runtime / "gprof.txt"
+                profile_text.write_text("previous profile\n")
+                self.output.write_text("previous report\n")
+                expected = ("failed with status 7" if status else
+                            "emitted iperf3 warning: WARNING: incomplete measurement")
+                with ExitStack() as stack:
+                    spawn, _, command, terminate = self.benchmark_collaborators(
+                        stack, [], None)
+                    spawn.side_effect = spawn_client
+                    collect = stack.enter_context(mock.patch.object(
+                        gprof, "collect_profile_files"))
+                    render = stack.enter_context(mock.patch.object(
+                        gprof, "render_markdown_report"))
+                    with self.assertRaisesRegex(SystemExit, expected):
+                        gprof.main(self.args + [
+                            "--skip-configure", "--skip-build", "--keep-profile-data"])
+                self.assertEqual(spawn.call_count, 4)
+                self.assertEqual(terminate.call_count, 4)
+                self.assertTrue(all(call.kwargs["stdout"].closed
+                                    for call in spawn.call_args_list))
+                self.assertTrue(spawn.call_args.kwargs["stderr"].closed)
+                self.assertIn(stdout, (self.runtime / "iperf3-parallel.stdout").read_text())
+                self.assertIn(stderr, (self.runtime / "iperf3-parallel.stderr").read_text())
+                collect.assert_not_called()
+                command.assert_not_called()
+                render.assert_not_called()
+                self.assertEqual(profile_text.read_text(), "previous profile\n")
+                self.assertEqual(self.output.read_text(), "previous report\n")
+
     def test_cleanup_failure_still_stops_every_child_and_closes_logs(self):
         for primary in (None, RuntimeError("benchmark failed")):
             for cleanup_error in (subprocess.TimeoutExpired("client", 2),
@@ -341,7 +411,7 @@ class PortOwnershipTests(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertIsNone(gprof._line_listen_port(row))
 
-    def test_only_owned_listeners_are_signalled_once(self):
+    def test_only_owned_listeners_are_signaled_once(self):
         binary = (gprof.ROOT / "build/multiplexd").resolve()
         iperf = (gprof.ROOT / "build/iperf3").resolve()
         rows = [self.row("*:8443", 42001), self.row("[::]:8443", 42001),
@@ -373,8 +443,13 @@ class BenchmarkProcessTests(unittest.TestCase):
         self.runtime = Path(self.temp.name)
         self.budget = gprof.ProcessShutdownBudget(0.1, 0.1)
 
-    def run_client(self, proc):
-        with mock.patch.object(gprof.subprocess, "Popen", return_value=proc) as spawn:
+    def run_client(self, proc, *, stdout="", stderr=""):
+        def spawn_client(*args, **kwargs):
+            kwargs["stdout"].write(stdout)
+            kwargs["stderr"].write(stderr)
+            return proc
+
+        with mock.patch.object(gprof.subprocess, "Popen", side_effect=spawn_client) as spawn:
             try:
                 return gprof.run_benchmark(
                     [["iperf3", "-c", "127.0.0.1"]], cwd=self.runtime,
@@ -450,7 +525,39 @@ class BenchmarkProcessTests(unittest.TestCase):
                 self.assertTrue(any("cleanup failed for benchmark client" in call.args[0]
                                     for call in logged.call_args_list))
 
-    def test_successful_client_is_not_signalled(self):
+    def test_failed_client_retains_diagnostics_and_closes_logs(self):
+        proc = self.process([7])
+        with self.assertRaisesRegex(
+                SystemExit, "benchmark command failed with status 7: iperf3 -c 127.0.0.1"):
+            self.run_client(proc, stdout="partial throughput\n", stderr="connection failed\n")
+        self.assertEqual((self.runtime / "stdout.log").read_text(),
+                         "$ iperf3 -c 127.0.0.1\npartial throughput\n")
+        self.assertEqual((self.runtime / "stderr.log").read_text(),
+                         "$ iperf3 -c 127.0.0.1\nconnection failed\n")
+        self.assertEqual(proc.wait.call_count, 1)
+        proc.send_signal.assert_not_called()
+        proc.terminate.assert_not_called()
+        proc.kill.assert_not_called()
+
+    def test_zero_exit_warning_in_either_stream_rejects_measurement(self):
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream):
+                proc = self.process([0])
+                logs = {"stdout": "completed throughput\n", "stderr": "client diagnostic\n"}
+                logs[stream] += "WARNING: incomplete measurement\n"
+                with self.assertRaisesRegex(
+                        SystemExit, "benchmark command emitted iperf3 warning: "
+                        "WARNING: incomplete measurement"):
+                    self.run_client(proc, **logs)
+                for name, content in logs.items():
+                    self.assertEqual((self.runtime / (name + ".log")).read_text(),
+                                     "$ iperf3 -c 127.0.0.1\n" + content)
+                self.assertEqual(proc.wait.call_count, 1)
+                proc.send_signal.assert_not_called()
+                proc.terminate.assert_not_called()
+                proc.kill.assert_not_called()
+
+    def test_successful_client_is_not_signaled(self):
         proc = self.process([0])
         self.assertIn("$ iperf3", self.run_client(proc))
         proc.send_signal.assert_not_called()
@@ -465,7 +572,6 @@ class CredentialTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(self.temp.cleanup)
         self.runtime = Path(self.temp.name)
-        self.binary = self.runtime / "non-openssl-binary"
 
     def assert_complete_fixture(self):
         for role in ("server", "client"):
@@ -483,14 +589,14 @@ class CredentialTests(unittest.TestCase):
                         path.write_text("old " + kind)
                 (self.runtime / (missing_role + "-key.pem")).unlink()
                 with mock.patch.object(gprof, "run_command") as command:
-                    gprof.ensure_certificates(self.binary, self.runtime)
+                    gprof.ensure_certificates(self.runtime)
                     command.assert_not_called()
                 self.assert_complete_fixture()
 
     def test_fresh_tls_assets_do_not_require_backend_generator(self):
         with mock.patch.object(gprof, "run_command") as command:
             server, client = gprof.prepare_runtime_assets(
-                self.binary, self.runtime, use_tls=True)
+                self.runtime, use_tls=True)
             command.assert_not_called()
         self.assert_complete_fixture()
         for config in (server, client):
@@ -502,14 +608,14 @@ class CredentialTests(unittest.TestCase):
         for role in ("server", "client"):
             for kind in ("cert", "key"):
                 (self.runtime / ("%s-%s.pem" % (role, kind))).write_text("custom")
-        gprof.ensure_certificates(self.binary, self.runtime)
+        gprof.ensure_certificates(self.runtime)
         for path in self.runtime.glob("*.pem"):
             self.assertEqual(path.read_text(), "custom")
 
     def test_plain_assets_need_no_certificates(self):
         with mock.patch.object(gprof, "ensure_certificates") as certificates:
             server, client = gprof.prepare_runtime_assets(
-                self.binary, self.runtime, use_tls=False)
+                self.runtime, use_tls=False)
             certificates.assert_not_called()
         self.assertEqual(list(self.runtime.glob("*.pem")), [])
         for config in (server, client):

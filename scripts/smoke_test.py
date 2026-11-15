@@ -12,7 +12,7 @@ Load topology (plain bidirectional, single tunnel, API enabled)
   * concurrent_streams  - many simultaneous request/response streams
   * half_close          - FIN-based half-close preserved end to end
   * coexistence         - bulk transfers must not starve interactive pings (DRR)
-  * random_fuzz         - randomised connect/send/recv/close/RST churn
+  * random_fuzz         - randomized connect/send/recv/close/RST churn
   * observability       - GET/POST /stats, /metrics, /config, /healthy
   * hot_reload          - PUT /config drains and reloads with streams active
   * graceful_shutdown   - SIGTERM with connections still open exits 0
@@ -73,6 +73,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -99,7 +100,7 @@ _ACTIONS = ["connect", "send_small", "send_large",
             "recv", "close_graceful", "close_abrupt"]
 _WEIGHTS = [4,          3,            2,            5,     2,               1]
 
-# Builtin self-signed RSA-4096 certificate (CN/subjectAltName=DNS:test.example)
+# Built-in self-signed RSA-4096 certificate (CN/subjectAltName=DNS:test.example)
 # and its key, used when the build under test lacks the OpenSSL-only --gencerts
 # tool.  Kept identical to src/tlsutil_test.c's test_cert_pem/test_key_pem so
 # the same backend-agnostic pair authenticates both peers via mutual pinning.
@@ -195,6 +196,26 @@ NL+YLwobqSZhkl4iZWt2wGODitzp/aQ=
 # ---------------------------------------------------------------------------
 # Utilities (style consistent with scripts/bench.py)
 # ---------------------------------------------------------------------------
+
+def ensure_certificates(runtime_dir: Path) -> None:
+    """Keep a complete caller-supplied fixture, or install the built-in pair."""
+    assets = {
+        runtime_dir / f"{role}-{kind}.pem": pem
+        for role in ("server", "client")
+        for kind, pem in (("cert", BUILTIN_CERT_PEM), ("key", BUILTIN_KEY_PEM))
+    }
+    existing = {path for path in assets if path.is_file()}
+    if len(existing) == len(assets):
+        return
+
+    # Publish missing files last so an interrupted repair is retried even
+    # when the old directory held a mixture of custom and built-in assets.
+    with tempfile.TemporaryDirectory(dir=runtime_dir) as staging:
+        for path in sorted(assets, key=lambda path: path not in existing):
+            staged = Path(staging) / path.name
+            staged.write_text(assets[path], encoding="utf-8")
+            staged.replace(path)
+
 
 def log(message: str) -> None:
     print(message, file=sys.stderr)
@@ -490,24 +511,30 @@ def udp_echo(port: int, payload: bytes, *, timeout: float = 10.0) -> bool:
     request is resent every 200 ms within *timeout*.
     """
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(0.2)
     deadline = time.monotonic() + timeout
     try:
-        while time.monotonic() < deadline:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            s.settimeout(min(0.2, remaining))
             s.sendto(payload, ("127.0.0.1", port))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            s.settimeout(min(0.2, remaining))
             try:
                 data, _addr = s.recvfrom(65536)
             except socket.timeout:
                 continue
             if data == payload:
-                return True
-        return False
+                return time.monotonic() < deadline
     finally:
         s.close()
 
 
 # ---------------------------------------------------------------------------
-# Kill-able TCP relay for session-resumption testing
+# TCP relay with interruptible connections for session-resumption testing
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -516,7 +543,7 @@ class _RelayPair:
     back: socket.socket
     cancel_read: socket.socket
     cancel_write: socket.socket
-    cancelled: threading.Event = field(default_factory=threading.Event)
+    canceled: threading.Event = field(default_factory=threading.Event)
     pumps: Tuple[threading.Thread, ...] = ()
 
 
@@ -589,7 +616,7 @@ class MuxRelay:
               dst: socket.socket) -> threading.Thread:
         def run() -> None:
             try:
-                while not pair.cancelled.is_set():
+                while not pair.canceled.is_set():
                     readable, _, _ = select.select(
                         [src, pair.cancel_read], [], [])
                     if pair.cancel_read in readable:
@@ -601,7 +628,7 @@ class MuxRelay:
                     if not data:
                         return
                     pending = memoryview(data)
-                    while pending and not pair.cancelled.is_set():
+                    while pending and not pair.canceled.is_set():
                         readable, _, _ = select.select(
                             [pair.cancel_read], [dst], [])
                         if readable:
@@ -616,7 +643,7 @@ class MuxRelay:
             except OSError:
                 pass
             finally:
-                if not pair.cancelled.is_set():
+                if not pair.canceled.is_set():
                     try:
                         dst.shutdown(socket.SHUT_WR)
                     except OSError:
@@ -631,7 +658,7 @@ class MuxRelay:
             pairs = self._pairs
             self._pairs = []
         for pair in pairs:
-            pair.cancelled.set()
+            pair.canceled.set()
             # Leave the byte unread so both pumps wake, including a pump
             # waiting for a backpressured destination to become writable.
             pair.cancel_write.sendall(b"!")
@@ -836,7 +863,7 @@ def binary_supports_gencerts(binary: Path) -> bool:
 
     The usage text lists ``--gencerts`` only when compiled ``WITH_OPENSSL``; the
     mbedTLS and no-TLS builds omit it, so probing ``--help`` reliably tells us
-    whether to generate certs or fall back to the builtin pair.
+    whether to generate certs or fall back to the built-in pair.
     """
     try:
         result = subprocess.run(
@@ -1336,7 +1363,7 @@ def scen_concurrent_streams(port: int, rng: random.Random, count: int,
             return
         try:
             try:
-                barrier.wait()  # maximise concurrency overlap
+                barrier.wait()  # maximize concurrency overlap
             except threading.BrokenBarrierError:
                 pass
             deadline = time.monotonic() + 20.0
@@ -1402,7 +1429,7 @@ def scen_coexistence(port: int, rng: random.Random, *,
 
     Saturating bulk streams run in the background while we time round-trips of
     tiny messages on separate streams; the DRR scheduler should keep the
-    interactive streams responsive rather than letting bulk monopolise the
+    interactive streams responsive rather than letting bulk monopolize the
     link.
     """
     if bulk_count <= 0 or bulk_size <= 0:
@@ -1512,7 +1539,7 @@ def scen_coexistence(port: int, rng: random.Random, *,
 def scen_random_fuzz(
     port: int, *, duration: float, rng: random.Random, log_path: Path,
 ) -> Tuple[bool, str, List[socket.socket]]:
-    """Randomised connect/send/recv/close/RST churn for *duration* seconds.
+    """Randomized connect/send/recv/close/RST churn for *duration* seconds.
 
     Returns ``(passed, detail, open_conns)``; the surviving sockets are handed
     back so the caller can use them for the graceful-shutdown check.
@@ -1634,7 +1661,7 @@ def scen_hot_reload(client_proc: "subprocess.Popen[bytes]", client_api: int,
                     base_cfg: Dict[str, object]) -> Tuple[bool, str]:
     """Reload via PUT /config with a stream in flight; verify drain + apply.
 
-    Checks the reload guarantees that a hot reload must honour:
+    Checks the reload guarantees that a hot reload must honor:
       * PUT /config parses and applies the new config (returns 204);
       * an already-established stream completes byte-exact despite the
         reload-triggered session drain;
@@ -1963,8 +1990,9 @@ def run_psk_topology(binary: Path, log_dir: Path, suite: Suite,
         if not rejected:
             return False, "server never rejected the mismatched claim"
         status, _body = api_request(cli_api2, "/healthy")
-        if status == 200:
-            return False, "impostor established a tunnel anyway"
+        if status != 503:
+            return False, ("client /healthy returned %d after claim rejection; "
+                           "expected 503" % status)
         return True, ("claim refused despite a valid key; client "
                       "/healthy=%d" % status)
 
@@ -2072,9 +2100,9 @@ def run_identity_verify_topology(binary: Path, log_dir: Path, suite: Suite,
         if not rejected:
             return False, "server never logged an identity rejection"
         status, _body = api_request(cli_api2, "/healthy")
-        if status == 200:
-            return False, ("server rejected the claim yet the client reports "
-                           "healthy, so a tunnel was established anyway")
+        if status != 503:
+            return False, ("client /healthy returned %d after claim rejection; "
+                           "expected 503" % status)
         return True, ("mismatched claim rejected before any stream; "
                       "client /healthy=%d" % status)
 
@@ -2247,9 +2275,9 @@ def scen_udp_multiflow(routes: Sequence[Tuple[int, bytes]],
                         if data not in sent[sock]:
                             return False, "UDP reply has wrong flow, data or backend"
                         payload = pending.get(sock)
-                        if payload is not None:
-                            if data == prefixes[sock] + payload:
-                                del pending[sock]
+                        if (payload is not None and data == prefixes[sock] + payload
+                                and time.monotonic() < deadline):
+                            del pending[sock]
                 if pending and time.monotonic() >= deadline:
                     return False, "%d UDP flows missing in round %d" % (
                         len(pending), round_no)
@@ -2870,10 +2898,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Provide the shared certificate set for all topologies.  Cert generation
     # (--gencerts) is an OpenSSL-only tool, absent from the mbedTLS and no-TLS
     # builds; when the build under test does not provide it, fall back to the
-    # builtin self-signed RSA-4096 cert/key (works with every TLS backend) used
+    # built-in self-signed RSA-4096 cert/key (works with every TLS backend) used
     # for both peers, exactly as the unit tests do.
     # identity.verify needs certificates carrying an identity URI
-    # subjectAltName; only --gencerts produces those, so the builtin-cert
+    # subjectAltName; only --gencerts produces those, so the built-in-cert
     # fallback below cannot exercise it.  --identity is spelled out because
     # certificates carry no identity unless asked; the values match what the
     # identity topology claims.
@@ -2894,7 +2922,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         log("")
         log("build has no --gencerts (non-OpenSSL backend); "
-            "using builtin RSA-4096 certificate")
+            "using built-in RSA-4096 certificate")
         for role in ("server", "client"):
             (log_dir / ("%s-cert.pem" % role)).write_text(
                 BUILTIN_CERT_PEM, encoding="utf-8")
@@ -2917,11 +2945,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                      loglevel=args.loglevel)
     else:
         log("")
-        log("skipping identity-verify topology: the builtin certificate "
+        log("skipping identity-verify topology: the built-in certificate "
             "carries no identity subjectAltName")
         suite.skip(IDENTITY_VERIFY_MATCH_SCENARIOS
                    + IDENTITY_VERIFY_MISMATCH_SCENARIOS,
-                   "builtin certificate carries no identity")
+                   "built-in certificate carries no identity")
     run_multi_peer_topology(binary, log_dir, suite, rng, sizes,
                             window=args.window, loglevel=args.loglevel)
     run_udp_negotiation_topology(binary, log_dir, suite, rng, sizes,
