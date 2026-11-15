@@ -63,11 +63,7 @@ static bool genpsk_one(const char *restrict name)
 		return false;
 	}
 	char hex[GENPSK_KEY_LEN * 2 + 2];
-	for (size_t i = 0; i < sizeof(key); i++) {
-		static const char digits[] = "0123456789abcdef";
-		hex[i * 2] = digits[key[i] >> 4u];
-		hex[i * 2 + 1] = digits[key[i] & 0x0fu];
-	}
+	encode_hex_lower(hex, key, sizeof(key));
 	hex[sizeof(hex) - 2] = '\n';
 	hex[sizeof(hex) - 1] = '\0';
 	tls_secure_erase(key, sizeof(key));

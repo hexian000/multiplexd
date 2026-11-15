@@ -275,6 +275,15 @@ void escape_identity(
 }
 
 #if WITH_TLS
+void encode_hex_lower(
+	char *restrict out, const unsigned char *restrict bytes,
+	const size_t len)
+{
+	for (size_t i = 0; i < len; i++) {
+		tohexlower(out + 2 * i, bytes[i]);
+	}
+}
+
 const char *tls_system_ca_file(void)
 {
 	const char *const override = getenv("SSL_CERT_FILE");

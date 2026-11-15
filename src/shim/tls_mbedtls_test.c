@@ -9,7 +9,7 @@
  * from the library or from the kernel, so no black-box handshake can present a
  * chosen one; the context layout is private; and the public API only ever
  * offers a well-formed derived PSK label, so no handshake hands psk_lookup_cb a
- * hostile identity.  Also the backend's PSA start-up, which only this TU can
+ * hostile identity.  Also the backend's PSA startup, which only this TU can
  * observe: it resets the library's global PSA state so a case sees it as a
  * fresh process would, whatever ran before.  This TU compiles tls_mbedtls.c
  * directly (its symbols are internal to this file, so it must not link `shim`)
@@ -65,6 +65,7 @@ bio_fault_recv(const int fd, void *buf, const size_t len, const int flags)
 
 static size_t backend_allocations;
 static bool backend_fail_next;
+static size_t backend_reallocation_size;
 
 static void *backend_malloc(size_t size)
 {
@@ -74,6 +75,17 @@ static void *backend_malloc(size_t size)
 		return NULL;
 	}
 	return malloc(size);
+}
+
+static void *backend_realloc(void *ptr, size_t size)
+{
+	backend_allocations++;
+	backend_reallocation_size = size;
+	if (backend_fail_next) {
+		backend_fail_next = false;
+		return NULL;
+	}
+	return realloc(ptr, size);
 }
 
 static void *backend_calloc(size_t count, size_t size)
@@ -89,12 +101,14 @@ static char *backend_strdup(const char *str)
 }
 
 #define malloc(size) backend_malloc(size)
+#define realloc(ptr, size) backend_realloc((ptr), (size))
 #define calloc(count, size) backend_calloc((count), (size))
 #define strdup(str) backend_strdup(str)
 
 /* Compile the backend into this TU to reach its static helpers. */
 #include "tls_mbedtls.c"
 #undef malloc
+#undef realloc
 #undef calloc
 #undef strdup
 
@@ -106,6 +120,7 @@ static char *backend_strdup(const char *str)
 #include <mbedtls/x509_crt.h>
 
 #include <mbedtls/net_sockets.h>
+#include <mbedtls/private_access.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/ssl_ciphersuites.h>
 #include <psa/crypto.h>
@@ -166,12 +181,21 @@ static void bio_pair_open(int fds[2])
 	T_CHECK(socket_set_nonblock(fds[1]) == 0);
 }
 
-#if !defined(MBEDTLS_LEGACY_RNG) || defined(MBEDTLS_PSA_CRYPTO_C)
 static void cleanup_ctx(void *data)
 {
 	tls_ctx_free(data);
 }
-#endif /* !defined(MBEDTLS_LEGACY_RNG) || defined(MBEDTLS_PSA_CRYPTO_C) */
+
+struct bio_connection {
+	struct tls_connection *conn;
+};
+
+static void cleanup_conn(void *data)
+{
+	struct bio_connection *const state = data;
+	tls_conn_free(state->conn);
+	state->conn = NULL;
+}
 
 static void bio_pair_cleanup(void *data)
 {
@@ -185,9 +209,65 @@ static void bio_pair_cleanup(void *data)
 	bio_fault_errno = 0;
 }
 
-static void *bio_ctx(const int fd)
+/* Socket BIOs retain real connection storage, including for descriptor zero.
+ * Releasing a connection leaves the caller-owned socket open. */
+T_DECLARE_CASE(test_socket_bio_uses_connection_fd_storage)
 {
-	return (void *)(intptr_t)fd;
+	unsigned char key[TLS_PSK_MIN_LEN] = { 1 };
+	struct tls_context *const ctx = tls_ctx_client(
+		&(struct tls_config){ .psk = key, .psk_len = sizeof(key) });
+	T_CHECK(ctx != NULL);
+	T_CLEANUP(cleanup_ctx, ctx);
+	static int fds[2];
+	bio_pair_open(fds);
+	T_CLEANUP(bio_pair_cleanup, fds);
+	static struct bio_connection state;
+	state.conn = NULL;
+	T_CLEANUP(cleanup_conn, &state);
+	const int modes[] = { 0, -1, fds[0] };
+	for (size_t i = 0; i < ARRAY_SIZE(modes); i++) {
+		struct tls_connection *const conn = tls_client(ctx, modes[i]);
+		state.conn = conn;
+		T_CHECK(conn != NULL);
+		struct tls_conn_impl *const c = tls_conn_raw(conn);
+		if (modes[i] >= 0) {
+			T_EXPECT_EQ(c->fd, modes[i]);
+			T_EXPECT(c->ssl.MBEDTLS_PRIVATE(p_bio) == &c->fd);
+			T_EXPECT(
+				c->ssl.MBEDTLS_PRIVATE(f_send) == tls_bio_send);
+			T_EXPECT(
+				c->ssl.MBEDTLS_PRIVATE(f_recv) == tls_bio_recv);
+		} else {
+			T_EXPECT(c->ssl.MBEDTLS_PRIVATE(p_bio) == c);
+			T_EXPECT(
+				c->ssl.MBEDTLS_PRIVATE(f_send) == tls_buf_send);
+			T_EXPECT(
+				c->ssl.MBEDTLS_PRIVATE(f_recv) == tls_buf_recv);
+		}
+		if (modes[i] == fds[0]) {
+			unsigned char byte = 'x';
+			T_EXPECT_EQ(
+				c->ssl.MBEDTLS_PRIVATE(f_send)(
+					c->ssl.MBEDTLS_PRIVATE(p_bio), &byte,
+					1),
+				1);
+			T_EXPECT_EQ(recv(fds[1], &byte, 1, 0), (ssize_t)1);
+			T_EXPECT_EQ(byte, (unsigned char)'x');
+			T_EXPECT_EQ(send(fds[1], "y", 1, 0), (ssize_t)1);
+			T_EXPECT_EQ(
+				c->ssl.MBEDTLS_PRIVATE(f_recv)(
+					c->ssl.MBEDTLS_PRIVATE(p_bio), &byte,
+					1),
+				1);
+			T_EXPECT_EQ(byte, (unsigned char)'y');
+		}
+		tls_conn_free(conn);
+		state.conn = NULL;
+	}
+	T_EXPECT_EQ(send(fds[0], "z", 1, 0), (ssize_t)1);
+	unsigned char byte = 0;
+	T_EXPECT_EQ(recv(fds[1], &byte, 1, 0), (ssize_t)1);
+	T_EXPECT_EQ(byte, (unsigned char)'z');
 }
 
 /* Bytes pass through both callbacks unchanged, and a read of an empty socket
@@ -200,20 +280,16 @@ T_DECLARE_CASE(test_bio_moves_bytes_and_empty_read_wants_read)
 	unsigned char buf[8];
 
 	T_EXPECT_EQ(
-		tls_bio_recv(bio_ctx(fds[0]), buf, sizeof(buf)),
+		tls_bio_recv(&fds[0], buf, sizeof(buf)),
 		MBEDTLS_ERR_SSL_WANT_READ);
 
 	static const unsigned char msg[] = "ping";
-	T_EXPECT_EQ(
-		tls_bio_send(bio_ctx(fds[0]), msg, sizeof(msg)),
-		(int)sizeof(msg));
+	T_EXPECT_EQ(tls_bio_send(&fds[0], msg, sizeof(msg)), (int)sizeof(msg));
 	T_EXPECT_EQ(recv(fds[1], buf, sizeof(buf), 0), (ssize_t)sizeof(msg));
 	T_EXPECT_EQ(memcmp(buf, msg, sizeof(msg)), 0);
 
 	T_EXPECT_EQ(send(fds[1], msg, sizeof(msg), 0), (ssize_t)sizeof(msg));
-	T_EXPECT_EQ(
-		tls_bio_recv(bio_ctx(fds[0]), buf, sizeof(buf)),
-		(int)sizeof(msg));
+	T_EXPECT_EQ(tls_bio_recv(&fds[0], buf, sizeof(buf)), (int)sizeof(msg));
 	T_EXPECT_EQ(memcmp(buf, msg, sizeof(msg)), 0);
 
 	(void)close(fds[0]);
@@ -235,7 +311,7 @@ T_DECLARE_CASE(test_bio_full_send_buffer_wants_write)
 	/* Far more than any AF_UNIX send buffer holds; the bound only keeps a
 	 * regression from spinning forever. */
 	for (int i = 0; i < 65536 && ret >= 0; i++) {
-		ret = tls_bio_send(bio_ctx(fds[0]), chunk, sizeof(chunk));
+		ret = tls_bio_send(&fds[0], chunk, sizeof(chunk));
 	}
 	T_EXPECT_EQ(ret, MBEDTLS_ERR_SSL_WANT_WRITE);
 
@@ -257,9 +333,9 @@ T_DECLARE_CASE(test_bio_after_peer_close_is_eof_then_reset)
 	fds[1] = -1;
 	unsigned char buf[8] = { 0 };
 
-	T_EXPECT_EQ(tls_bio_recv(bio_ctx(fds[0]), buf, sizeof(buf)), 0);
+	T_EXPECT_EQ(tls_bio_recv(&fds[0], buf, sizeof(buf)), 0);
 	T_EXPECT_EQ(
-		tls_bio_send(bio_ctx(fds[0]), buf, sizeof(buf)),
+		tls_bio_send(&fds[0], buf, sizeof(buf)),
 		MBEDTLS_ERR_NET_CONN_RESET);
 
 	(void)close(fds[0]);
@@ -269,12 +345,13 @@ T_DECLARE_CASE(test_bio_after_peer_close_is_eof_then_reset)
 /* An invalid descriptor (EBADF) is a plain I/O failure, not a reset. */
 T_DECLARE_CASE(test_bio_bad_fd_is_io_failure)
 {
+	int fd = -1;
 	unsigned char buf[8] = { 0 };
 	T_EXPECT_EQ(
-		tls_bio_send(bio_ctx(-1), buf, sizeof(buf)),
+		tls_bio_send(&fd, buf, sizeof(buf)),
 		MBEDTLS_ERR_NET_SEND_FAILED);
 	T_EXPECT_EQ(
-		tls_bio_recv(bio_ctx(-1), buf, sizeof(buf)),
+		tls_bio_recv(&fd, buf, sizeof(buf)),
 		MBEDTLS_ERR_NET_RECV_FAILED);
 }
 
@@ -294,11 +371,11 @@ T_DECLARE_CASE(test_bio_transient_errnos_are_retriable)
 	for (size_t i = 0; i < ARRAY_SIZE(k_transient); i++) {
 		bio_fault_errno = k_transient[i];
 		T_EXPECT_EQ(
-			tls_bio_send(bio_ctx(fds[0]), buf, sizeof(buf)),
+			tls_bio_send(&fds[0], buf, sizeof(buf)),
 			MBEDTLS_ERR_SSL_WANT_WRITE);
 		bio_fault_errno = k_transient[i];
 		T_EXPECT_EQ(
-			tls_bio_recv(bio_ctx(fds[0]), buf, sizeof(buf)),
+			tls_bio_recv(&fds[0], buf, sizeof(buf)),
 			MBEDTLS_ERR_SSL_WANT_READ);
 	}
 
@@ -319,11 +396,11 @@ T_DECLARE_CASE(test_bio_econnreset_is_conn_reset)
 
 	bio_fault_errno = ECONNRESET;
 	T_EXPECT_EQ(
-		tls_bio_send(bio_ctx(fds[0]), buf, sizeof(buf)),
+		tls_bio_send(&fds[0], buf, sizeof(buf)),
 		MBEDTLS_ERR_NET_CONN_RESET);
 	bio_fault_errno = ECONNRESET;
 	T_EXPECT_EQ(
-		tls_bio_recv(bio_ctx(fds[0]), buf, sizeof(buf)),
+		tls_bio_recv(&fds[0], buf, sizeof(buf)),
 		MBEDTLS_ERR_NET_CONN_RESET);
 
 	(void)close(fds[0]);
@@ -342,13 +419,9 @@ T_DECLARE_CASE(test_bio_eintr_is_retried)
 	unsigned char buf[8] = { 0 };
 
 	bio_fault_errno = EINTR;
-	T_EXPECT_EQ(
-		tls_bio_send(bio_ctx(fds[0]), buf, sizeof(buf)),
-		(int)sizeof(buf));
+	T_EXPECT_EQ(tls_bio_send(&fds[0], buf, sizeof(buf)), (int)sizeof(buf));
 	bio_fault_errno = EINTR;
-	T_EXPECT_EQ(
-		tls_bio_recv(bio_ctx(fds[1]), buf, sizeof(buf)),
-		(int)sizeof(buf));
+	T_EXPECT_EQ(tls_bio_recv(&fds[1], buf, sizeof(buf)), (int)sizeof(buf));
 
 	(void)close(fds[0]);
 	fds[0] = -1;
@@ -691,12 +764,129 @@ T_DECLARE_CASE(test_psk_ciphersuites_compact_owned_storage)
 	T_EXPECT_EQ(backend_allocations, (size_t)0);
 }
 
+T_DECLARE_CASE(test_fifo_append_uses_tail_before_compacting)
+{
+	unsigned char *buf = malloc(16);
+	T_CHECK(buf != NULL);
+	size_t off = 0, len = 0, cap = 16;
+	T_CHECK(buf_fifo_push(
+		&buf, &off, &len, &cap, (const unsigned char *)"abcdef", 6));
+	unsigned char out[16];
+	T_EXPECT_EQ(buf_fifo_pop(buf, &off, &len, out, 2), (size_t)2);
+	backend_allocations = 0;
+	T_EXPECT(buf_fifo_push(
+		&buf, &off, &len, &cap, (const unsigned char *)"ghij", 4));
+	T_EXPECT_EQ(off, (size_t)2);
+	T_EXPECT_EQ(len, (size_t)8);
+	T_EXPECT_EQ(backend_allocations, (size_t)0);
+	T_EXPECT_EQ(memcmp(buf, "abcdefghij", 10), 0);
+	T_EXPECT_EQ(buf_fifo_pop(buf, &off, &len, out, sizeof(out)), (size_t)8);
+	T_EXPECT_EQ(memcmp(out, "cdefghij", 8), 0);
+	T_EXPECT_EQ(off, (size_t)0);
+	T_EXPECT_EQ(len, (size_t)0);
+	free(buf);
+}
+
+T_DECLARE_CASE(test_fifo_compacts_only_when_tail_is_exhausted)
+{
+	unsigned char *buf = malloc(8);
+	T_CHECK(buf != NULL);
+	size_t off = 0, len = 0, cap = 8;
+	T_CHECK(buf_fifo_push(
+		&buf, &off, &len, &cap, (const unsigned char *)"abcdef", 6));
+	unsigned char out[8];
+	T_EXPECT_EQ(buf_fifo_pop(buf, &off, &len, out, 4), (size_t)4);
+	backend_allocations = 0;
+	T_EXPECT(buf_fifo_push(
+		&buf, &off, &len, &cap, (const unsigned char *)"ghijkl", 6));
+	T_EXPECT_EQ(off, (size_t)0);
+	T_EXPECT_EQ(len, (size_t)8);
+	T_EXPECT_EQ(cap, (size_t)8);
+	T_EXPECT_EQ(backend_allocations, (size_t)0);
+	T_EXPECT_EQ(buf_fifo_pop(buf, &off, &len, out, sizeof(out)), (size_t)8);
+	T_EXPECT_EQ(memcmp(out, "efghijkl", 8), 0);
+	free(buf);
+}
+
+T_DECLARE_CASE(test_fifo_growth_failure_retains_pending_bytes)
+{
+	unsigned char *buf = malloc(8);
+	T_CHECK(buf != NULL);
+	size_t off = 0, len = 0, cap = 8;
+	T_CHECK(buf_fifo_push(
+		&buf, &off, &len, &cap, (const unsigned char *)"abcdef", 6));
+	unsigned char out[16];
+	T_EXPECT_EQ(buf_fifo_pop(buf, &off, &len, out, 2), (size_t)2);
+	unsigned char *const original = buf;
+	backend_fail_next = true;
+	T_EXPECT(!buf_fifo_push(
+		&buf, &off, &len, &cap, (const unsigned char *)"ghijkl", 6));
+	T_EXPECT(buf == original);
+	T_EXPECT_EQ(off, (size_t)2);
+	T_EXPECT_EQ(len, (size_t)4);
+	T_EXPECT_EQ(cap, (size_t)8);
+	T_EXPECT_EQ(memcmp(buf + off, "cdef", len), 0);
+	T_EXPECT(buf_fifo_push(
+		&buf, &off, &len, &cap, (const unsigned char *)"ghijkl", 6));
+	T_EXPECT_EQ(cap, (size_t)4096);
+	T_EXPECT_EQ(off, (size_t)2);
+	T_EXPECT_EQ(
+		buf_fifo_pop(buf, &off, &len, out, sizeof(out)), (size_t)10);
+	T_EXPECT_EQ(memcmp(out, "cdefghijkl", 10), 0);
+	free(buf);
+}
+
+T_DECLARE_CASE(test_fifo_grows_for_large_append)
+{
+	unsigned char *buf = NULL;
+	size_t off = 0, len = 0, cap = 0;
+	unsigned char data[5000];
+	memset(data, 0x5a, sizeof(data));
+	T_EXPECT(buf_fifo_push(&buf, &off, &len, &cap, data, sizeof(data)));
+	T_EXPECT_EQ(cap, (size_t)10000);
+	T_EXPECT_EQ(len, sizeof(data));
+	T_EXPECT_EQ(memcmp(buf, data, sizeof(data)), 0);
+	free(buf);
+}
+
+T_DECLARE_CASE(test_fifo_rejects_unrepresentable_growth)
+{
+	unsigned char *buf = malloc(1);
+	T_CHECK(buf != NULL);
+	buf[0] = 'a';
+	size_t off = 0, len = 1, cap = 1;
+	backend_allocations = 0;
+	T_EXPECT(!buf_fifo_push(
+		&buf, &off, &len, &cap, (const unsigned char *)"x", SIZE_MAX));
+	T_EXPECT_EQ(backend_allocations, (size_t)0);
+	T_EXPECT_EQ(len, (size_t)1);
+	T_EXPECT_EQ(buf[0], (unsigned char)'a');
+	free(buf);
+	buf = NULL;
+	/* A representable size above the doubling limit must reach realloc
+	 * without wrapping. The seam fails it before any byte is accessed. */
+	len = 0;
+	cap = 0;
+	backend_fail_next = true;
+	T_EXPECT(!buf_fifo_push(
+		&buf, &off, &len, &cap, (const unsigned char *)"x", SIZE_MAX));
+	T_EXPECT_EQ(backend_reallocation_size, SIZE_MAX);
+	T_EXPECT(buf == NULL);
+	T_EXPECT_EQ(cap, (size_t)0);
+}
+
 static const struct testing_suite suite[] = {
+	T_CASE(test_fifo_append_uses_tail_before_compacting),
+	T_CASE(test_fifo_compacts_only_when_tail_is_exhausted),
+	T_CASE(test_fifo_growth_failure_retains_pending_bytes),
+	T_CASE(test_fifo_grows_for_large_append),
+	T_CASE(test_fifo_rejects_unrepresentable_growth),
 	T_CASE(test_alpn_tokens_share_one_allocation),
 	T_CASE(test_alpn_record_separator_storage),
 	T_CASE(test_psk_ciphersuites_compact_owned_storage),
 	T_CASE(test_map_io_error_new_session_ticket_is_retriable),
 	T_CASE(test_map_io_error_classifies_known_codes),
+	T_CASE(test_socket_bio_uses_connection_fd_storage),
 	T_CASE(test_bio_moves_bytes_and_empty_read_wants_read),
 	T_CASE(test_bio_full_send_buffer_wants_write),
 	T_CASE(test_bio_after_peer_close_is_eof_then_reset),

@@ -11,7 +11,10 @@
 #if WITH_TLS
 
 #include "codec/base64.h"
+#include "io/file.h"
+#include "io/stream.h"
 #include "meta/arraysize.h"
+#include "os/clock.h"
 #include "utils/slog.h"
 #include "utils/testing.h"
 
@@ -745,7 +748,7 @@ static char *setup_cert_dir(
 		free(origdir);
 		return NULL;
 	}
-	/* Build absolute paths using the @ prefix recognised by tls_load_cert. */
+	/* Build absolute paths using the @ prefix recognized by tls_load_cert. */
 	(void)snprintf(cert_out, cert_sz, "@%s/t-cert.pem", tmpl);
 	(void)snprintf(key_out, key_sz, "@%s/t-key.pem", tmpl);
 	if (chdir(origdir) != 0) {
@@ -1976,7 +1979,7 @@ T_DECLARE_CASE(test_tls_weak_digest_cert_rejected)
 
 /* Verify tls_shutdown is one-way: sending close_notify returns NONE without
  * waiting for the peer, and the peer observes the close via tls_recv returning
- * ZERO_RETURN.  This is the unified contract both backends must honour. */
+ * ZERO_RETURN.  This is the unified contract both backends must honor. */
 T_DECLARE_CASE(test_tls_shutdown_oneway)
 {
 	char tmpl[] = TLS_TEST_TMPDIR "/tls_test_XXXXXX";
@@ -2940,6 +2943,74 @@ T_DECLARE_CASE(test_tls_psk_handshake)
 	T_EXPECT_STREQ(cli_label, PSK_ONES_LABEL);
 }
 
+/* Per-op payload for the throughput benches: 16 KiB, the TLS 1.3 maximum
+ * record plaintext size. */
+enum { BENCH_BUFSIZE = 16384 };
+
+static short tls_poll_events(enum tls_error err)
+{
+	switch (err) {
+	case TLS_ERROR_NONE:
+		return 0;
+	case TLS_ERROR_WANT_READ:
+		return POLLIN;
+	case TLS_ERROR_WANT_WRITE:
+		return POLLOUT;
+	default:
+		return -1;
+	}
+}
+
+/* Drive both nonblocking endpoints, so a partial ciphertext record can be
+ * drained even while the sender still reports zero committed plaintext. */
+static bool transfer_tls_record(
+	struct tls_connection *cli, struct tls_connection *srv,
+	const int fds[2], const unsigned char *send_buf,
+	unsigned char *recv_buf)
+{
+	size_t sent = 0, received = 0;
+	int_fast64_t deadline = 0;
+	while (sent < BENCH_BUFSIZE || received < BENCH_BUFSIZE) {
+		size_t nw = BENCH_BUFSIZE - sent, nr = BENCH_BUFSIZE - received;
+		const short send_events =
+			tls_poll_events(tls_send(cli, send_buf + sent, &nw));
+		if (send_events < 0) {
+			return false;
+		}
+		const short recv_events = tls_poll_events(
+			tls_recv(srv, recv_buf + received, &nr));
+		if (recv_events < 0) {
+			return false;
+		}
+		sent += nw;
+		received += nr;
+		if (nw != 0 || nr != 0) {
+			continue;
+		}
+
+		const int_fast64_t now = clock_monotonic_ns();
+		if (now < 0) {
+			return false;
+		}
+		if (deadline == 0) {
+			deadline = now + 5 * INT64_C(1000000000);
+		}
+		if (now >= deadline) {
+			return false;
+		}
+		struct pollfd wait[] = {
+			{ .fd = fds[0], .events = recv_events },
+			{ .fd = fds[1], .events = send_events },
+		};
+		const int ms = (int)((deadline - now + 999999) / 1000000);
+		const int ready = poll(wait, ARRAY_SIZE(wait), ms);
+		if (ready == 0 || (ready < 0 && errno != EINTR)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 /* A fd-backed write must preserve its pending record across WANT_WRITE.
  * Every retry uses the original pointer and requested length, even though the
  * previous call reported zero committed plaintext bytes. */
@@ -3047,6 +3118,13 @@ T_DECLARE_CASE(test_tls_fd_send_backpressure_retry)
 	T_EXPECT_EQ(tls_recv(srv_conn, received, &len), TLS_ERROR_NONE);
 	T_EXPECT_EQ(len, sizeof(tail));
 	T_EXPECT(memcmp(received, tail, sizeof(tail)) == 0);
+
+	/* The benchmark must finish a full 16 KiB record even when this small
+	 * socket buffer forces a retry midway through the ciphertext. */
+	memset(received, 0, BENCH_BUFSIZE);
+	T_EXPECT(transfer_tls_record(
+		cli_conn, srv_conn, fds, payload, received));
+	T_EXPECT(memcmp(received, payload, BENCH_BUFSIZE) == 0);
 
 	release_cleanup(_t_, free, received);
 	release_cleanup(_t_, free, payload);
@@ -4893,10 +4971,6 @@ static bool tcp_bench_setup(void)
 	return bench_loopback_pair(tcp_bench_fds);
 }
 
-/* Per-op payload for the throughput benches: 16 KiB, the TLS 1.3 maximum
- * record plaintext size. */
-enum { BENCH_BUFSIZE = 16384 };
-
 T_DECLARE_BENCH(bench_tcp_throughput)
 {
 	/* One-time setup: the loopback pair persists across calibration rounds and
@@ -5014,8 +5088,14 @@ T_DECLARE_BENCH(bench_tls_throughput)
 	 * calibration rounds and is torn down at process exit. */
 	static bool ready = false;
 	if (!ready) {
-		(void)fprintf(stderr, "--- TLS library: %s\n", tls_version());
-		(void)fflush(stderr);
+		struct io_stream *const log = io_filewriter(stderr);
+		T_CHECK(log != NULL);
+		slog_setoutput(SLOG_OUTPUT_STREAM, log);
+		slog_setlevel(LOG_LEVEL_INFO);
+		LOGI_F("TLS library: %s", tls_version());
+		slog_setlevel(LOG_LEVEL_SILENCE);
+		slog_setoutput(SLOG_OUTPUT_DISCARD);
+		T_CHECK(io_stream_close(log) == 0);
 		T_CHECK(bench_setup());
 		T_CHECK(atexit(bench_teardown) == 0);
 		ready = true;
@@ -5027,21 +5107,9 @@ T_DECLARE_BENCH(bench_tls_throughput)
 	memset(send_buf, 0xA5, sizeof(send_buf));
 
 	for (uint_fast64_t i = 0; i < _b_->N; i++) {
-		/* tls_send does partial writes and tls_recv returns at most one
-		 * record per call (and a backend may split the payload across
-		 * several records), so drain the whole payload each way. */
-		for (size_t off = 0; off < sizeof(send_buf);) {
-			size_t n = sizeof(send_buf) - off;
-			T_CHECK(tls_send(bench_cli_conn, send_buf + off, &n) ==
-				TLS_ERROR_NONE);
-			off += n;
-		}
-		for (size_t off = 0; off < sizeof(recv_buf);) {
-			size_t n = sizeof(recv_buf) - off;
-			T_CHECK(tls_recv(bench_srv_conn, recv_buf + off, &n) ==
-				TLS_ERROR_NONE);
-			off += n;
-		}
+		T_CHECK(transfer_tls_record(
+			bench_cli_conn, bench_srv_conn, bench_fds, send_buf,
+			recv_buf));
 	}
 }
 

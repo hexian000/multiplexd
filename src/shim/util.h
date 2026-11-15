@@ -184,6 +184,10 @@ void escape_identity(
 	enum escape_ctx ctx);
 
 #if WITH_TLS
+/* Write two lowercase hex digits per byte, without a terminator. */
+void encode_hex_lower(
+	char *restrict out, const unsigned char *restrict bytes, size_t len);
+
 /* System PEM CA bundle: SSL_CERT_FILE if set, else the first installed
  * standard Unix bundle. Borrowed path; NULL on failure (logged). */
 const char *tls_system_ca_file(void);

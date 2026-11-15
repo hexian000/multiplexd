@@ -1036,7 +1036,7 @@ void tls_ctx_free(struct tls_context *restrict ctx)
 /* BIO callbacks: drive mbedtls over a non-blocking fd. */
 static int tls_bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
-	const int fd = (int)(intptr_t)ctx;
+	const int fd = *(const int *)ctx;
 	ssize_t n;
 	int err;
 	do {
@@ -1061,7 +1061,7 @@ static int tls_bio_send(void *ctx, const unsigned char *buf, size_t len)
 
 static int tls_bio_recv(void *ctx, unsigned char *buf, size_t len)
 {
-	const int fd = (int)(intptr_t)ctx;
+	const int fd = *(const int *)ctx;
 	ssize_t n;
 	int err;
 	do {
@@ -1085,20 +1085,25 @@ static int tls_bio_recv(void *ctx, unsigned char *buf, size_t len)
 }
 
 /* Append datalen bytes to a FIFO staging buffer (buf, off, len, cap),
- * compacting any drained prefix and growing as needed. Returns false on
- * allocation failure (buffer left intact), true otherwise. */
+ * compacting a drained prefix only when tail space is insufficient and growing
+ * as needed. Returns false if the append cannot be allocated (buffer left
+ * intact), true otherwise. */
 static bool buf_fifo_push(
 	unsigned char **restrict buf, size_t *restrict off,
 	size_t *restrict len, size_t *restrict cap,
 	const unsigned char *restrict data, const size_t datalen)
 {
-	if (*off > 0) {
-		memmove(*buf, *buf + *off, *len);
-		*off = 0;
+	if (datalen > SIZE_MAX - *len) {
+		return false;
 	}
 	const size_t needed = *len + datalen;
 	if (needed > *cap) {
-		const size_t newcap = needed < 4096u ? 4096u : needed * 2u;
+		size_t newcap = needed;
+		if (needed < 4096u) {
+			newcap = 4096u;
+		} else if (needed <= SIZE_MAX / 2u) {
+			newcap = needed * 2u;
+		}
 		unsigned char *const p = realloc(*buf, newcap);
 		if (p == NULL) {
 			return false;
@@ -1106,7 +1111,11 @@ static bool buf_fifo_push(
 		*buf = p;
 		*cap = newcap;
 	}
-	memcpy(*buf + *len, data, datalen);
+	if (datalen > *cap - *off - *len) {
+		memmove(*buf, *buf + *off, *len);
+		*off = 0;
+	}
+	memcpy(*buf + *off + *len, data, datalen);
 	*len += datalen;
 	return true;
 }
@@ -1205,8 +1214,8 @@ static struct tls_connection *tls_conn_new(
 	if (fd >= 0) {
 		conn->fd = fd;
 		mbedtls_ssl_set_bio(
-			&conn->ssl, (void *)(intptr_t)fd, tls_bio_send,
-			tls_bio_recv, NULL);
+			&conn->ssl, &conn->fd, tls_bio_send, tls_bio_recv,
+			NULL);
 	} else {
 		mbedtls_ssl_set_bio(
 			&conn->ssl, conn, tls_buf_send, tls_buf_recv, NULL);
@@ -1407,7 +1416,7 @@ enum tls_error tls_shutdown(struct tls_connection *conn)
 	case MBEDTLS_ERR_NET_RECV_FAILED:
 		/* Classify transport failures during close_notify as
 		 * TLS_ERROR_SYSCALL, matching map_io_error() and the OpenSSL
-		 * backend rather than funnelling them to TLS_ERROR_SSL. A failed
+		 * backend rather than funneling them to TLS_ERROR_SSL. A failed
 		 * shutdown is benign, so keep the DEBUG level both backends use. */
 		LOG_MBEDERROR(DEBUG, "mbedtls_ssl_close_notify", ret);
 		return TLS_ERROR_SYSCALL;
@@ -1577,15 +1586,9 @@ bool tls_peer_psk_label(
 	return true;
 }
 
-/* Info string for tls_psk_label()'s HKDF-Expand.  Must stay byte-identical to
- * the OpenSSL backend's PSK_LABEL_INFO: the label travels on the wire, so the
- * two backends have to derive the same one from the same key. */
-#define PSK_LABEL_INFO "multiplexd psk id v1"
-#define PSK_LABEL_RAW_LEN (TLS_PSK_LABEL_MAX / 2u)
-
 /* HKDF-SHA256 with an absent (all-zero) salt, matching OpenSSL's EVP_KDF
  * default. Split on the same version boundary as the RNG: 4.x removed the
- * legacy mbedtls_hkdf() module in favour of PSA. */
+ * legacy mbedtls_hkdf() module in favor of PSA. */
 static bool psk_hkdf_sha256(
 	const unsigned char *restrict psk, const size_t psk_len,
 	unsigned char *restrict out, const size_t out_len)
@@ -1603,8 +1606,8 @@ static bool psk_hkdf_sha256(
 	}
 	const int ret = mbedtls_hkdf(
 		md, NULL, 0, psk, psk_len,
-		(const unsigned char *)PSK_LABEL_INFO,
-		sizeof(PSK_LABEL_INFO) - 1, out, out_len);
+		(const unsigned char *)TLS_PSK_LABEL_INFO,
+		sizeof(TLS_PSK_LABEL_INFO) - 1, out, out_len);
 	if (ret != 0) {
 		LOG_MBEDERROR(ERROR, "mbedtls_hkdf", ret);
 		return false;
@@ -1625,8 +1628,8 @@ static bool psk_hkdf_sha256(
 	if (st == PSA_SUCCESS) {
 		st = psa_key_derivation_input_bytes(
 			&op, PSA_KEY_DERIVATION_INPUT_INFO,
-			(const unsigned char *)PSK_LABEL_INFO,
-			sizeof(PSK_LABEL_INFO) - 1);
+			(const unsigned char *)TLS_PSK_LABEL_INFO,
+			sizeof(TLS_PSK_LABEL_INFO) - 1);
 	}
 	if (st == PSA_SUCCESS) {
 		st = psa_key_derivation_output_bytes(&op, out, out_len);
@@ -1649,15 +1652,11 @@ bool tls_psk_label(
 	    psk_len > TLS_PSK_MAX_LEN) {
 		return false;
 	}
-	unsigned char raw[PSK_LABEL_RAW_LEN];
+	unsigned char raw[TLS_PSK_LABEL_RAW_LEN];
 	if (!psk_hkdf_sha256(psk, psk_len, raw, sizeof(raw))) {
 		return false;
 	}
-	for (size_t i = 0; i < sizeof(raw); i++) {
-		static const char hex[] = "0123456789abcdef";
-		buf[i * 2] = hex[raw[i] >> 4u];
-		buf[i * 2 + 1] = hex[raw[i] & 0x0fu];
-	}
+	encode_hex_lower(buf, raw, sizeof(raw));
 	buf[TLS_PSK_LABEL_MAX] = '\0';
 	mbedtls_platform_zeroize(raw, sizeof(raw));
 	*len = TLS_PSK_LABEL_MAX;

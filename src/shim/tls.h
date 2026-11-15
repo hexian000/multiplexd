@@ -69,6 +69,10 @@ struct tls_callback {
 #endif /* WITH_MBEDTLS */
 /* Derived identity label: 16 octets, lowercase hex, excluding the NUL. */
 #define TLS_PSK_LABEL_MAX 32u
+/* Shared HKDF-Expand domain and output length. Changing the derivation changes
+ * every deployment's wire labels, so a revision must bump the version. */
+#define TLS_PSK_LABEL_INFO "multiplexd psk id v1"
+#define TLS_PSK_LABEL_RAW_LEN (TLS_PSK_LABEL_MAX / 2u)
 
 /**
  * @brief Resolve a PSK identity offered by a client (server role).
@@ -342,8 +346,10 @@ enum tls_error tls_handshake(struct tls_connection *conn);
  * @param conn Target connection.
  * @param[in] buf Source bytes.
  * @param[inout] len In: bytes to write. Out: bytes committed.
- * @return NONE (advance past @p len bytes); WANT_READ/WANT_WRITE (nothing
- * committed — retry with the same @p buf and @p len); else fatal.
+ * @return NONE on success. Advance by the output byte count. WANT_READ and
+ * WANT_WRITE set the output count to zero. To retry, restore the original
+ * requested byte count in @p len and pass the same @p buf and contents.
+ * Other errors are fatal.
  */
 enum tls_error tls_send(
 	struct tls_connection *conn, const void *restrict buf,

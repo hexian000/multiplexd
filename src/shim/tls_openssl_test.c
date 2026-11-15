@@ -56,15 +56,19 @@ static void *backend_calloc(size_t count, size_t size)
 
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/prov_ssl.h>
 #include <openssl/safestack.h>
 #include <openssl/ssl.h>
+#include <openssl/sslerr.h>
 #include <openssl/types.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -142,7 +146,7 @@ static EVP_PKEY *gen_ec(const char *const curve)
 /* Build a certificate over @p key signed with @p md.  When @p issuer_cn is NULL
  * the certificate is self-signed (subject == issuer, so it carries EXFLAG_SS
  * and models a trust anchor); otherwise @p issuer_cn becomes a distinct issuer
- * name, modelling a non-self-signed intermediate.  The strength callback under
+ * name, modeling a non-self-signed intermediate.  The strength callback under
  * test inspects only the digest algorithm and public key, never verifying the
  * signature, so a self-key signature on a mismatched issuer is sufficient.
  * Returns NULL on failure. */
@@ -692,7 +696,142 @@ T_DECLARE_CASE(test_psk_label_reuses_connection_storage)
 	release_cleanup(_t_, cleanup_conn, conn);
 }
 
+struct retry_notifier {
+	struct tls_connection *conn;
+	int calls;
+	bool fed;
+};
+
+static void feed_retry_notifier(void *data)
+{
+	struct retry_notifier *const notifier = data;
+	const unsigned char partial_record = 0x16;
+	notifier->calls++;
+	notifier->fed = tls_input(notifier->conn, &partial_record, 1);
+	ERR_raise(ERR_LIB_SSL, SSL_R_UNEXPECTED_MESSAGE);
+	errno = EIO;
+}
+
+T_DECLARE_CASE(test_io_retry_survives_notifier_input)
+{
+	struct tls_context *const ctx = tls_ctx_client(&(struct tls_config){
+		.psk = psk_key, .psk_len = sizeof(psk_key) });
+	T_CHECK(ctx != NULL);
+	T_CLEANUP(cleanup_ctx, ctx);
+	for (int receive = 0; receive < 2; receive++) {
+		struct tls_connection *const conn = tls_client(ctx, -1);
+		T_CHECK(conn != NULL);
+		T_CLEANUP(cleanup_conn, conn);
+		struct retry_notifier notifier = { .conn = conn };
+		tls_set_callback(
+			conn, &(struct tls_callback){
+				      .ctx = &notifier,
+				      .on_send = feed_retry_notifier });
+		unsigned char byte = 0;
+		size_t len = 0;
+		T_EXPECT_EQ(
+			receive ? tls_recv(conn, &byte, &len) :
+				  tls_send(conn, &byte, &len),
+			TLS_ERROR_NONE);
+		T_EXPECT_EQ(notifier.calls, 0);
+		len = 1;
+		const enum tls_error err = receive ?
+						   tls_recv(conn, &byte, &len) :
+						   tls_send(conn, &byte, &len);
+		ERR_clear_error();
+		T_EXPECT_EQ(err, TLS_ERROR_WANT_READ);
+		T_EXPECT_EQ(len, (size_t)0);
+		T_EXPECT_EQ(notifier.calls, 1);
+		T_EXPECT(notifier.fed);
+		release_cleanup(_t_, cleanup_conn, conn);
+	}
+}
+
+T_DECLARE_CASE(test_context_role_settings)
+{
+	EVP_PKEY *const key = gen_ec("prime256v1");
+	T_CLEANUP(cleanup_key, key);
+	X509 *const cert = make_cert(key, EVP_sha256(), NULL);
+	T_CLEANUP(cleanup_cert, cert);
+	T_CHECK(cert != NULL);
+	BIO *const cert_pem = BIO_new(BIO_s_mem());
+	T_CLEANUP(cleanup_bio, cert_pem);
+	BIO *const key_pem = BIO_new(BIO_s_mem());
+	T_CLEANUP(cleanup_bio, key_pem);
+	T_CHECK(cert_pem != NULL && key_pem != NULL);
+	T_CHECK(PEM_write_bio_X509(cert_pem, cert) == 1);
+	T_CHECK(PEM_write_bio_PrivateKey(
+			key_pem, key, NULL, NULL, 0, NULL, NULL) == 1);
+	T_CHECK(BIO_write(cert_pem, "", 1) == 1);
+	T_CHECK(BIO_write(key_pem, "", 1) == 1);
+	char *cert_data = NULL;
+	char *key_data = NULL;
+	T_CHECK(BIO_get_mem_data(cert_pem, &cert_data) > 0);
+	T_CHECK(BIO_get_mem_data(key_pem, &key_data) > 0);
+	for (int psk = 0; psk < 2; psk++) {
+		for (int server = 0; server < 2; server++) {
+			const struct tls_config conf = {
+				.cert = psk ? NULL : cert_data,
+				.key = psk ? NULL : key_data,
+				.authcerts = psk ? NULL : &cert_data,
+				.authcerts_count = psk ? 0 : 1,
+				.psk_lookup =
+					psk && server ? psk_lookup_any : NULL,
+				.psk = psk && !server ? psk_key : NULL,
+				.psk_len = psk && !server ? sizeof(psk_key) : 0,
+				.alpn = "h2",
+				.sni = "role.test",
+				.readahead = true,
+			};
+			struct tls_context *const ctx =
+				server ? tls_ctx_server(&conf) :
+					 tls_ctx_client(&conf);
+			T_CHECK(ctx != NULL);
+			T_CLEANUP(cleanup_ctx, ctx);
+			struct tls_ctx_impl *const c = tls_ctx_raw(ctx);
+			T_EXPECT_EQ(
+				SSL_CTX_get_min_proto_version(c->ssl_ctx),
+				TLS1_3_VERSION);
+			T_EXPECT_EQ(
+				SSL_CTX_get_max_proto_version(c->ssl_ctx),
+				TLS1_3_VERSION);
+			T_EXPECT_EQ(SSL_CTX_get_read_ahead(c->ssl_ctx), 1);
+			T_EXPECT_EQ(c->alpn_cb_registered, server != 0);
+			if (server) {
+				T_EXPECT(c->sni == NULL);
+			} else {
+				T_EXPECT(
+					c->sni != NULL &&
+					strcmp(c->sni, "role.test") == 0);
+			}
+			if (!psk) {
+				T_EXPECT_EQ(
+					SSL_CTX_get_verify_mode(c->ssl_ctx),
+					SSL_VERIFY_PEER |
+						(server ?
+							 SSL_VERIFY_FAIL_IF_NO_PEER_CERT :
+							 0));
+				T_EXPECT(
+					SSL_CTX_get_verify_callback(
+						c->ssl_ctx) ==
+					tls_verify_cert_strength_cb);
+			} else if (!server) {
+				T_EXPECT_EQ(
+					SSL_CTX_get_verify_mode(c->ssl_ctx),
+					SSL_VERIFY_PEER);
+				T_EXPECT(
+					SSL_CTX_get_verify_callback(
+						c->ssl_ctx) ==
+					tls_verify_reject_cert_cb);
+			}
+			release_cleanup(_t_, cleanup_ctx, ctx);
+		}
+	}
+}
+
 static const struct testing_suite suite[] = {
+	T_CASE(test_io_retry_survives_notifier_input),
+	T_CASE(test_context_role_settings),
 	T_CASE(test_alpn_uses_one_backend_allocation),
 	T_CASE(test_psk_label_reuses_connection_storage),
 	T_CASE(test_cert_connection_has_no_psk_label_owner),

@@ -212,13 +212,6 @@ alpn_wire_from_list(const char *restrict list, struct alpn_wire **restrict out)
 	return true;
 }
 
-/* Info string for tls_psk_label()'s HKDF-Expand.  Versioned: changing the
- * derivation changes every deployment's wire labels, so a future revision must
- * bump this rather than silently reinterpret the same input. */
-#define PSK_LABEL_INFO "multiplexd psk id v1"
-/* Octets of HKDF output behind the hex label. */
-#define PSK_LABEL_RAW_LEN (TLS_PSK_LABEL_MAX / 2u)
-
 bool tls_psk_label(
 	const unsigned char *restrict psk, const size_t psk_len,
 	char *restrict buf, size_t *restrict len)
@@ -242,7 +235,7 @@ bool tls_psk_label(
 	/* Salt is deliberately absent: HKDF-Extract with an all-zero salt, so
 	 * both backends agree without exchanging one. */
 	char digest[] = "SHA256";
-	char info[] = PSK_LABEL_INFO;
+	char info[] = TLS_PSK_LABEL_INFO;
 	const OSSL_PARAM params[] = {
 		OSSL_PARAM_construct_utf8_string(
 			OSSL_KDF_PARAM_DIGEST, digest, 0),
@@ -252,18 +245,14 @@ bool tls_psk_label(
 			OSSL_KDF_PARAM_INFO, info, sizeof(info) - 1),
 		OSSL_PARAM_construct_end(),
 	};
-	unsigned char raw[PSK_LABEL_RAW_LEN];
+	unsigned char raw[TLS_PSK_LABEL_RAW_LEN];
 	const int ret = EVP_KDF_derive(kctx, raw, sizeof(raw), params);
 	EVP_KDF_CTX_free(kctx);
 	if (ret <= 0) {
 		LOG_SSLERROR(ERROR, "EVP_KDF_derive");
 		return false;
 	}
-	for (size_t i = 0; i < sizeof(raw); i++) {
-		static const char hex[] = "0123456789abcdef";
-		buf[i * 2] = hex[raw[i] >> 4u];
-		buf[i * 2 + 1] = hex[raw[i] & 0x0fu];
-	}
+	encode_hex_lower(buf, raw, sizeof(raw));
 	buf[TLS_PSK_LABEL_MAX] = '\0';
 	OPENSSL_cleanse(raw, sizeof(raw));
 	*len = TLS_PSK_LABEL_MAX;
@@ -1178,10 +1167,12 @@ static bool tls_conf_is_psk(const struct tls_config *restrict conf)
 	return conf->psk_lookup != NULL || conf->psk_len > 0;
 }
 
-struct tls_context *tls_ctx_server(const struct tls_config *conf)
+static struct tls_context *
+tls_ctx_init(const struct tls_config *conf, const bool is_server)
 {
 	ERR_clear_error();
-	struct tls_context *ctx = tls_ctx_new(TLS_server_method());
+	struct tls_context *ctx = tls_ctx_new(
+		is_server ? TLS_server_method() : TLS_client_method());
 	if (ctx == NULL) {
 		return NULL;
 	}
@@ -1190,145 +1181,52 @@ struct tls_context *tls_ctx_server(const struct tls_config *conf)
 
 	if (!SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_3_VERSION)) {
 		LOG_SSLERROR(ERROR, "SSL_CTX_set_min_proto_version");
-		tls_ctx_free(ctx);
-		return NULL;
+		goto fail;
 	}
 	if (!SSL_CTX_set_max_proto_version(ssl_ctx, TLS1_3_VERSION)) {
 		LOG_SSLERROR(ERROR, "SSL_CTX_set_max_proto_version");
-		tls_ctx_free(ctx);
-		return NULL;
+		goto fail;
 	}
-
 	tls_ctx_tune(ssl_ctx, conf->kernel_offload, conf->readahead);
 
 	const bool is_psk = tls_conf_is_psk(conf);
 	if (is_psk && conf->system_trust) {
 		LOGE("tls.system_trust cannot be combined with PSK");
-		tls_ctx_free(ctx);
-		return NULL;
+		goto fail;
 	}
 	if (!is_psk) {
+		/* Both roles require a local certificate for mutual authentication. */
 		if (!tls_load_cert(ctx, conf->cert)) {
 			LOGE("failed to load TLS certificate");
-			tls_ctx_free(ctx);
-			return NULL;
+			goto fail;
 		}
-
 		if (!tls_load_key(ctx, conf->key)) {
 			LOGE("failed to load TLS private key");
-			tls_ctx_free(ctx);
-			return NULL;
+			goto fail;
 		}
-
 		if (!SSL_CTX_check_private_key(ssl_ctx)) {
 			LOG_SSLERROR(ERROR, "SSL_CTX_check_private_key");
-			tls_ctx_free(ctx);
-			return NULL;
+			goto fail;
 		}
-
 		if (conf->system_trust && !tls_load_system_trust(ctx)) {
 			LOGE("tls.system_trust: failed to load system PEM CA bundle");
-			tls_ctx_free(ctx);
-			return NULL;
+			goto fail;
 		}
-
 		if (!tls_load_authcerts(
 			    ctx, conf->authcerts, conf->authcerts_count)) {
 			LOGE("failed to load authorized certificates");
-			tls_ctx_free(ctx);
-			return NULL;
+			goto fail;
 		}
+		/* Verify against the configured trust store; servers also require
+		 * the peer to present a certificate. Hostname checks are omitted
+		 * (see "Deployment Notes" in README.md). */
 		SSL_CTX_set_verify(
 			ssl_ctx,
-			SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+			SSL_VERIFY_PEER |
+				(is_server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT :
+					     0),
 			tls_verify_cert_strength_cb);
-	}
-
-	if (!tls_ctx_apply_ciphersuites(ssl_ctx, conf->ciphersuites)) {
-		tls_ctx_free(ctx);
-		return NULL;
-	}
-
-	/* After the suite list is applied: the PSK is bound to a hash chosen
-	 * from it, and the list is then narrowed to that hash. */
-	if (is_psk && !tls_ctx_set_psk(c, conf, true)) {
-		tls_ctx_free(ctx);
-		return NULL;
-	}
-
-	if (!tls_ctx_set_alpn(c, true, conf->alpn)) {
-		tls_ctx_free(ctx);
-		return NULL;
-	}
-
-	return ctx;
-}
-
-struct tls_context *tls_ctx_client(const struct tls_config *conf)
-{
-	ERR_clear_error();
-	struct tls_context *ctx = tls_ctx_new(TLS_client_method());
-	if (ctx == NULL) {
-		return NULL;
-	}
-	struct tls_ctx_impl *const c = tls_ctx_raw(ctx);
-	SSL_CTX *const ssl_ctx = c->ssl_ctx;
-
-	if (!SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_3_VERSION)) {
-		LOG_SSLERROR(ERROR, "SSL_CTX_set_min_proto_version");
-		tls_ctx_free(ctx);
-		return NULL;
-	}
-	if (!SSL_CTX_set_max_proto_version(ssl_ctx, TLS1_3_VERSION)) {
-		LOG_SSLERROR(ERROR, "SSL_CTX_set_max_proto_version");
-		tls_ctx_free(ctx);
-		return NULL;
-	}
-	tls_ctx_tune(ssl_ctx, conf->kernel_offload, conf->readahead);
-
-	const bool is_psk = tls_conf_is_psk(conf);
-	if (is_psk && conf->system_trust) {
-		LOGE("tls.system_trust cannot be combined with PSK");
-		tls_ctx_free(ctx);
-		return NULL;
-	}
-	if (!is_psk) {
-		/* Client certificate is mandatory for mutual authentication */
-		if (!tls_load_cert(ctx, conf->cert)) {
-			LOGE("failed to load TLS certificate");
-			tls_ctx_free(ctx);
-			return NULL;
-		}
-
-		if (!tls_load_key(ctx, conf->key)) {
-			LOGE("failed to load TLS private key");
-			tls_ctx_free(ctx);
-			return NULL;
-		}
-
-		if (!SSL_CTX_check_private_key(ssl_ctx)) {
-			LOG_SSLERROR(ERROR, "SSL_CTX_check_private_key");
-			tls_ctx_free(ctx);
-			return NULL;
-		}
-
-		if (conf->system_trust && !tls_load_system_trust(ctx)) {
-			LOGE("tls.system_trust: failed to load system PEM CA bundle");
-			tls_ctx_free(ctx);
-			return NULL;
-		}
-
-		if (!tls_load_authcerts(
-			    ctx, conf->authcerts, conf->authcerts_count)) {
-			LOGE("failed to load authorized certificates");
-			tls_ctx_free(ctx);
-			return NULL;
-		}
-		/* Verify the peer certificate against the configured trust store;
-		 * hostname checks are omitted (see "Deployment Notes" in README.md). */
-		SSL_CTX_set_verify(
-			ssl_ctx, SSL_VERIFY_PEER, tls_verify_cert_strength_cb);
-	} else {
+	} else if (!is_server) {
 		/* Offering a PSK does not oblige the server to use it: refuse
 		 * the certificate handshake it can fall back to. */
 		SSL_CTX_set_verify(
@@ -1336,32 +1234,41 @@ struct tls_context *tls_ctx_client(const struct tls_config *conf)
 	}
 
 	if (!tls_ctx_apply_ciphersuites(ssl_ctx, conf->ciphersuites)) {
-		tls_ctx_free(ctx);
-		return NULL;
+		goto fail;
+	}
+	/* After the suite list is applied: the PSK is bound to a hash chosen
+	 * from it, and the list is then narrowed to that hash. */
+	if (is_psk && !tls_ctx_set_psk(c, conf, is_server)) {
+		goto fail;
+	}
+	if (!tls_ctx_set_alpn(c, is_server, conf->alpn)) {
+		goto fail;
 	}
 
-	if (is_psk && !tls_ctx_set_psk(c, conf, false)) {
-		tls_ctx_free(ctx);
-		return NULL;
-	}
-
-	if (!tls_ctx_set_alpn(c, false, conf->alpn)) {
-		tls_ctx_free(ctx);
-		return NULL;
-	}
-
-	/* Retain the SNI; tls_client applies it per-connection via
-	 * SSL_set_tlsext_host_name.  An empty string omits the extension. */
-	if (conf->sni != NULL && conf->sni[0] != '\0') {
+	/* Retain the client SNI; tls_client applies it per-connection via
+	 * SSL_set_tlsext_host_name. An empty string omits the extension. */
+	if (!is_server && conf->sni != NULL && conf->sni[0] != '\0') {
 		c->sni = OPENSSL_strdup(conf->sni);
 		if (c->sni == NULL) {
 			LOGOOM();
-			tls_ctx_free(ctx);
-			return NULL;
+			goto fail;
 		}
 	}
-
 	return ctx;
+
+fail:
+	tls_ctx_free(ctx);
+	return NULL;
+}
+
+struct tls_context *tls_ctx_server(const struct tls_config *conf)
+{
+	return tls_ctx_init(conf, true);
+}
+
+struct tls_context *tls_ctx_client(const struct tls_config *conf)
+{
+	return tls_ctx_init(conf, false);
 }
 
 struct tls_context *tls_ctx_ref(struct tls_context *restrict ctx)
@@ -1595,6 +1502,32 @@ enum tls_error tls_handshake(struct tls_connection *conn)
 	}
 }
 
+static enum tls_error map_io_error(
+	const int err, const int ret, const int saved_errno,
+	const char *operation)
+{
+	switch (err) {
+	case SSL_ERROR_NONE:
+		return TLS_ERROR_NONE;
+	case SSL_ERROR_SSL:
+		LOG_SSLERROR(ERROR, operation);
+		return TLS_ERROR_SSL;
+	case SSL_ERROR_WANT_READ:
+		return TLS_ERROR_WANT_READ;
+	case SSL_ERROR_WANT_WRITE:
+		return TLS_ERROR_WANT_WRITE;
+	case SSL_ERROR_SYSCALL:
+		LOG_SSL_SYSCALL(ERROR, operation, ret, saved_errno);
+		return TLS_ERROR_SYSCALL;
+	case SSL_ERROR_ZERO_RETURN:
+		return TLS_ERROR_ZERO_RETURN;
+	default:
+		break;
+	}
+	LOG_SSLERROR(ERROR, operation);
+	return TLS_ERROR_UNKNOWN;
+}
+
 enum tls_error tls_send(
 	struct tls_connection *conn, const void *restrict buf,
 	size_t *restrict len)
@@ -1619,26 +1552,7 @@ enum tls_error tls_send(
 		return TLS_ERROR_NONE;
 	}
 	*len = 0;
-	switch (err) {
-	case SSL_ERROR_NONE:
-		return TLS_ERROR_NONE;
-	case SSL_ERROR_SSL:
-		LOG_SSLERROR(ERROR, "SSL_write");
-		return TLS_ERROR_SSL;
-	case SSL_ERROR_WANT_READ:
-		return TLS_ERROR_WANT_READ;
-	case SSL_ERROR_WANT_WRITE:
-		return TLS_ERROR_WANT_WRITE;
-	case SSL_ERROR_SYSCALL:
-		LOG_SSL_SYSCALL(ERROR, "SSL_write", ret, saved_errno);
-		return TLS_ERROR_SYSCALL;
-	case SSL_ERROR_ZERO_RETURN:
-		return TLS_ERROR_ZERO_RETURN;
-	default:
-		break;
-	}
-	LOG_SSLERROR(ERROR, "SSL_write");
-	return TLS_ERROR_UNKNOWN;
+	return map_io_error(err, ret, saved_errno, "SSL_write");
 }
 
 enum tls_error
@@ -1666,26 +1580,7 @@ tls_recv(struct tls_connection *conn, void *restrict buf, size_t *restrict len)
 		return TLS_ERROR_NONE;
 	}
 	*len = 0;
-	switch (err) {
-	case SSL_ERROR_NONE:
-		return TLS_ERROR_NONE;
-	case SSL_ERROR_SSL:
-		LOG_SSLERROR(ERROR, "SSL_read");
-		return TLS_ERROR_SSL;
-	case SSL_ERROR_WANT_READ:
-		return TLS_ERROR_WANT_READ;
-	case SSL_ERROR_WANT_WRITE:
-		return TLS_ERROR_WANT_WRITE;
-	case SSL_ERROR_SYSCALL:
-		LOG_SSL_SYSCALL(ERROR, "SSL_read", ret, saved_errno);
-		return TLS_ERROR_SYSCALL;
-	case SSL_ERROR_ZERO_RETURN:
-		return TLS_ERROR_ZERO_RETURN;
-	default:
-		break;
-	}
-	LOG_SSLERROR(ERROR, "SSL_read");
-	return TLS_ERROR_UNKNOWN;
+	return map_io_error(err, ret, saved_errno, "SSL_read");
 }
 
 enum tls_error tls_shutdown(struct tls_connection *conn)
