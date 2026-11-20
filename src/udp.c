@@ -92,12 +92,6 @@ void udp_socket_unref(struct udp_socket *sock)
 	free(sock);
 }
 
-void udp_dgram_free(struct udp_dgram *d)
-{
-	udp_socket_unref(d->sock);
-	free(d);
-}
-
 /* Create a nonblocking, close-on-exec UDP socket for sa's family; -1 (logged)
  * on failure. */
 static int udp_socket_open(const struct sockaddr *restrict sa)
@@ -170,8 +164,49 @@ struct udp_route {
 	union sockaddr_max client;
 	struct hashkey key;
 	void *target;
+	/* Each loop maintains its own timestamp so a cached event-loop time
+	 * on one thread cannot overwrite newer activity on the other. */
 	ev_tstamp last_seen;
+#if WITH_THREADS
+	atomic_size_t refs;
+	_Atomic(ev_tstamp) last_reply;
+#else
+	size_t refs;
+	ev_tstamp last_reply;
+#endif
 };
+
+static struct udp_route *route_ref(struct udp_route *r)
+{
+	if (r != NULL) {
+		UDP_COUNTER_ADD(&r->refs, 1);
+	}
+	return r;
+}
+
+static void route_unref(struct udp_route *r)
+{
+	if (r == NULL) {
+		return;
+	}
+#if WITH_THREADS
+	if (atomic_fetch_sub_explicit(&r->refs, 1, memory_order_acq_rel) != 1) {
+		return;
+	}
+#else
+	if (--r->refs != 0) {
+		return;
+	}
+#endif
+	free(r);
+}
+
+void udp_dgram_free(struct udp_dgram *d)
+{
+	route_unref(d->route);
+	udp_socket_unref(d->sock);
+	free(d);
+}
 
 struct udp_listener {
 	struct ev_loop *loop;
@@ -200,7 +235,7 @@ static bool route_free_cb(
 	(void)table;
 	(void)key;
 	(void)data;
-	free(element);
+	route_unref(element);
 	return true;
 }
 
@@ -212,10 +247,11 @@ static bool route_expire_cb(
 	(void)key;
 	const struct udp_listener *const restrict l = data;
 	struct udp_route *const restrict r = element;
-	if (ev_now(l->loop) - r->last_seen < l->idle_timeout) {
+	const ev_tstamp cutoff = ev_now(l->loop) - l->idle_timeout;
+	if (r->last_seen > cutoff || r->last_reply > cutoff) {
 		return true;
 	}
-	free(r);
+	route_unref(r);
 	return false;
 }
 
@@ -256,6 +292,7 @@ static struct udp_route *listener_add_route(
 	*r = (struct udp_route){
 		.client = *client,
 		.target = target,
+		.refs = 1,
 	};
 	r->key = (struct hashkey){
 		.len = sizeof(r->client),
@@ -297,14 +334,16 @@ static void listener_route(
 	}
 	if (l->cb.deliver_borrowed != NULL) {
 		const struct udp_dgram_view view = {
+			.route = route_ref(r),
 			.sock = l->sock,
 			.from = client,
 			.data = l->buf,
 			.len = len,
 		};
 		r->last_seen = ev_now(l->loop);
-		/* Last use of r: delivery may forget every route to its target. */
+		/* Delivery may forget the route while the view is borrowed. */
 		l->cb.deliver_borrowed(l->cb.ctx, r->target, &view);
+		route_unref(r);
 		return;
 	}
 	struct udp_dgram *const restrict d = malloc(sizeof(*d) + len);
@@ -315,6 +354,7 @@ static void listener_route(
 	}
 	r->last_seen = ev_now(l->loop);
 	d->next = NULL;
+	d->route = route_ref(r);
 	d->sock = udp_socket_ref(l->sock);
 	d->from = *client;
 	d->len = len;
@@ -432,7 +472,7 @@ static bool route_forget_cb(
 	if (r->target != data) {
 		return true;
 	}
-	free(r);
+	route_unref(r);
 	return false;
 }
 
@@ -466,6 +506,7 @@ struct udp_flow {
 	 * replies go out through, and the client they go to.  NULL sock marks a
 	 * passive flow. */
 	struct udp_socket *sock;
+	struct udp_route *route;
 	union sockaddr_max client;
 	struct hashkey key;
 	unsigned char key_data[UDP_FLOW_KEY_SIZE];
@@ -518,6 +559,7 @@ static void flows_drop(const struct udp_flows *restrict f)
 static void flow_free(struct udp_flows *restrict f, struct udp_flow *flow)
 {
 	if (flow->sock != NULL) {
+		route_unref(flow->route);
 		udp_socket_unref(flow->sock);
 	} else {
 		ev_io_stop(f->loop, &flow->w_read);
@@ -666,6 +708,7 @@ static struct udp_flow *flow_open_active(
 		free(flow);
 		return NULL;
 	}
+	flow->route = route_ref(d->route);
 	if (LOGLEVEL(DEBUG)) {
 		char addr_str[64];
 		(void)sa_format(addr_str, sizeof(addr_str), &d->from->sa);
@@ -678,6 +721,7 @@ static struct udp_flow *flow_open_active(
 void udp_flows_input(struct udp_flows *f, struct udp_dgram *d)
 {
 	const struct udp_dgram_view view = {
+		.route = d->route,
 		.sock = d->sock,
 		.from = &d->from,
 		.data = d->data,
@@ -707,6 +751,11 @@ void udp_flows_input_borrowed(
 	if (flow == NULL) {
 		flows_drop(f);
 		return;
+	}
+	/* A listener can expire and replace a route before this flow's sweep. */
+	if (flow->route != d->route) {
+		route_unref(flow->route);
+		flow->route = route_ref(d->route);
 	}
 	flow->last_seen = ev_now(f->loop);
 	/* mux_dgram_send counts its own drops. */
@@ -815,6 +864,9 @@ void udp_flows_recv(
 	ssize_t n;
 	int fd;
 	if (flow->sock != NULL) {
+		if (flow->route != NULL) {
+			flow->route->last_reply = flow->last_seen;
+		}
 		fd = flow->sock->fd;
 		n =
 			sendto(fd, payload, len, 0, &flow->client.sa,

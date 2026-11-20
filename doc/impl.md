@@ -1560,15 +1560,17 @@ flowchart LR
   shares the port. The first datagram from a client calls `pick`, which uses
   the TCP routing (`server_pick_local()` or `identity_listener_pick()`), and
   that choice sticks as a route keyed by the zero-padded client address.
+  The listener expires the route after both client and reply traffic go idle.
   `udp_listener_forget()` drops routes to a tunnel before
   `server_close_and_fold()` frees it.
-- **Handoff.** Each datagram is copied into a `udp_dgram` holding a reference to
-  the listener's `udp_socket`. With threads it joins the tunnel's FIFO, guarded
-  by `open_mu` and bounded by `mux.lossymux.queue`, and `w_async` wakes the
-  tunnel. Without threads it goes straight to `udp_flows_input()`.
+- **Handoff.** With threads, a `udp_dgram` owns the payload and references to
+  the listener socket and client route. It joins the tunnel's FIFO, guarded by
+  `open_mu` and bounded by `mux.lossymux.queue`, and `w_async` wakes the
+  tunnel. Without threads the tunnel consumes a borrowed datagram view.
 - **Flows (`udp_flows`, tunnel loop).** The table has two indexes: flow id, and
   (socket, client) for active flows. Ids take the local stream parity and skip
-  live ones. An active flow keeps a `udp_socket` reference and answers its
+  live ones. An active flow holds its route to record reply activity, keeps
+  a `udp_socket` reference, and answers its
   client with `sendto()` on that shared descriptor, so the return path needs no
   cross-thread hop. A DATAGRAM for an unknown peer-parity id opens a passive
   flow: `forward_addr` is resolved synchronously, like a stream's connect

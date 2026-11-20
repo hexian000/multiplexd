@@ -1489,6 +1489,44 @@ T_DECLARE_CASE(test_listener_routes_and_forgets)
 	T_EXPECT_EQ(picks_after, 3);
 }
 
+/* Replies keep the client's tunnel selection alive through a listener sweep. */
+T_DECLARE_CASE(test_listener_reply_keeps_client_route)
+{
+	struct udp_fixture fx;
+	if (udp_fixture_setup(&fx, false) != 0) {
+		udp_fixture_teardown(&fx);
+		T_FATAL("udp_fixture_setup failed");
+		return;
+	}
+	const int c = client_socket();
+	T_CHECK(c >= 0);
+	T_CHECK(send_to(c, &fx.listener_addr, "open") &&
+		run_until_sent(&fx, 1));
+	struct udp_route *const route = client_route(fx.listener, c);
+	T_CHECK(route != NULL);
+	route->last_seen = ev_now(fx.loop) - fx.listener->idle_timeout;
+
+	static const unsigned char reply[] = "reply";
+	udp_flows_recv(
+		fx.flows, fx.ss.sent[0].flow, reply, sizeof(reply) - 1, NULL);
+	listener_sweep_cb(fx.loop, &fx.listener->w_sweep, EV_TIMER);
+	const bool retained = client_route(fx.listener, c) != NULL;
+	fx.refuse_pick = true;
+	const bool sent = send_to(c, &fx.listener_addr, "again");
+	listener_read_cb(fx.loop, &fx.listener->w_read, EV_READ);
+	const bool same_flow =
+		fx.ss.num_sent == 2 &&
+		sent_is(&fx.ss.sent[1], fx.ss.sent[0].flow, "again");
+	const int picks = fx.picks;
+	(void)close(c);
+	udp_fixture_teardown(&fx);
+
+	T_EXPECT(retained);
+	T_EXPECT(sent);
+	T_EXPECT(same_flow);
+	T_EXPECT_EQ(picks, 1);
+}
+
 /* Route expiry is independent of flow expiry: a timed-out client is picked
  * again, a younger route remains sticky, and the last expiry stops the timer. */
 T_DECLARE_CASE(test_listener_sweep_expires_idle_routes)
@@ -1709,6 +1747,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_flows_sweep_expires_idle_flow),
 	T_CASE(test_flows_input_drops_when_not_ready),
 	T_CASE(test_listener_routes_and_forgets),
+	T_CASE(test_listener_reply_keeps_client_route),
 	T_CASE(test_listener_sweep_expires_idle_routes),
 	T_CASE(test_listener_idle_timeout_reload),
 	T_CASE(test_flow_outlives_listener),

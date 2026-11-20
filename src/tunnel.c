@@ -1279,6 +1279,7 @@ static void tunnel_dgram_input(struct tunnel *t, const struct udp_dgram_view *d)
 static void tunnel_dgram_owned_input(struct tunnel *t, struct udp_dgram *d)
 {
 	const struct udp_dgram_view view = {
+		.route = d->route,
 		.sock = d->sock,
 		.from = &d->from,
 		.data = d->data,

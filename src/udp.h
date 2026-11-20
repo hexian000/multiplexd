@@ -28,6 +28,7 @@ struct hashtable;
  * outlives a listener stopped by a reload until its last flow expires.
  * References may be taken and dropped on any thread. */
 struct udp_socket;
+struct udp_route;
 
 /* Take one more reference to sock; returns sock. */
 struct udp_socket *udp_socket_ref(struct udp_socket *sock);
@@ -43,6 +44,8 @@ struct udp_dgram_view {
 	const union sockaddr_max *from;
 	const unsigned char *data;
 	size_t len;
+	/* Borrowed route for reply activity, or NULL for unrouted input. */
+	struct udp_route *route;
 };
 
 /* One datagram read by a udp_listener, on its way to a tunnel's flows. */
@@ -54,10 +57,12 @@ struct udp_dgram {
 	/* Its sender, zero-padded so it can serve as a flow key. */
 	union sockaddr_max from;
 	size_t len;
+	/* Keeps the route alive during the handoff to the tunnel. */
+	struct udp_route *route;
 	unsigned char data[];
 };
 
-/* Drop d's socket reference and free it. */
+/* Drop d's route and socket references and free it. */
 void udp_dgram_free(struct udp_dgram *d);
 
 /* --- Listener: one bound UDP socket, on the server loop --- */
@@ -81,7 +86,7 @@ struct udp_listener;
  * @brief Bind a UDP socket on @p sa and start reading it.
  * @param reuseport Also set SO_REUSEPORT (SO_REUSEADDR is always set).
  * @param idle_timeout Seconds a client's route to its tunnel survives without a
- * datagram from that client.
+ * datagram in either direction.
  * @param num_dropped Counts datagrams dropped before reaching a tunnel; plain,
  * since it is only touched on the server loop.
  * @return The listener, or NULL (logged) on failure.
