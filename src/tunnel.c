@@ -236,42 +236,23 @@ struct tunnel {
 		/* Per-tunnel stream lifecycle counters; updated by the session
 		 * thread via the mux_session_counters pointer-block. */
 		struct {
-#if WITH_THREADS
-			atomic_size_t num_streams;
-			atomic_size_t num_stream_halfopen;
-			atomic_uint_least64_t num_stream_opened;
-			atomic_uint_least64_t num_stream_accepted;
-			atomic_uint_least64_t num_stream_fastopen;
-			atomic_uint_least64_t num_stream_established;
-			atomic_uint_least64_t num_stream_succeeded;
-			atomic_uint_least64_t num_stream_failed;
-#else /* WITH_THREADS */
-			size_t num_streams;
-			size_t num_stream_halfopen;
-			uint_least64_t num_stream_opened;
-			uint_least64_t num_stream_accepted;
-			uint_least64_t num_stream_fastopen;
-			uint_least64_t num_stream_established;
-			uint_least64_t num_stream_succeeded;
-			uint_least64_t num_stream_failed;
-#endif /* WITH_THREADS */
+			mux_gauge num_streams;
+			mux_gauge num_stream_halfopen;
+			mux_counter num_stream_opened;
+			mux_counter num_stream_accepted;
+			mux_counter num_stream_fastopen;
+			mux_counter num_stream_established;
+			mux_counter num_stream_succeeded;
+			mux_counter num_stream_failed;
 		} stream_cnt;
 		/* Per-tunnel traffic byte counters; updated by the session thread
 		 * via the mux_session_counters pointer-block. */
 		struct {
-#if WITH_THREADS
-			atomic_uint_least64_t byt_mux_recv;
-			atomic_uint_least64_t byt_mux_sent;
+			mux_counter byt_mux_recv;
+			mux_counter byt_mux_sent;
 			/* PUSH-frame payload bytes only */
-			atomic_uint_least64_t byt_push_recv;
-			atomic_uint_least64_t byt_push_sent;
-#else /* WITH_THREADS */
-			uint_least64_t byt_mux_recv;
-			uint_least64_t byt_mux_sent;
-			/* PUSH-frame payload bytes only */
-			uint_least64_t byt_push_recv;
-			uint_least64_t byt_push_sent;
-#endif /* WITH_THREADS */
+			mux_counter byt_push_recv;
+			mux_counter byt_push_sent;
 		} traffic_cnt;
 		/* Per-tunnel error and control counters.  The session thread bumps
 		 * the RST and stream-error fields through the
@@ -834,7 +815,7 @@ static bool tunnel_do_connect(struct tunnel *restrict t, int *restrict err_out)
 /* Every dial after the initial one: the backoff timer firing, the immediate
  * attempt on transport loss, and the on-demand dial of an idle_timeout tunnel.
  * num_reconnects counts here, where the attempt is actually made, so a backoff
- * that is scheduled and then cancelled leaves it untouched. */
+ * that is scheduled and then canceled leaves it untouched. */
 static bool tunnel_redial(struct tunnel *restrict t, int *restrict err_out)
 {
 	TPUB_ADD(t->error_cnt.num_reconnects, 1);
@@ -2118,39 +2099,18 @@ static void tunnel_load_counters(
 	const struct tunnel *restrict t,
 	struct tunnel_final_counters *restrict out)
 {
-#if WITH_THREADS
-	out->num_stream_opened = (uint_least64_t)atomic_load_explicit(
-		&t->stream_cnt.num_stream_opened, memory_order_relaxed);
-	out->num_stream_accepted = (uint_least64_t)atomic_load_explicit(
-		&t->stream_cnt.num_stream_accepted, memory_order_relaxed);
-	out->num_stream_fastopen = (uint_least64_t)atomic_load_explicit(
-		&t->stream_cnt.num_stream_fastopen, memory_order_relaxed);
-	out->num_stream_established = (uint_least64_t)atomic_load_explicit(
-		&t->stream_cnt.num_stream_established, memory_order_relaxed);
-	out->num_stream_succeeded = (uint_least64_t)atomic_load_explicit(
-		&t->stream_cnt.num_stream_succeeded, memory_order_relaxed);
-	out->num_stream_failed = (uint_least64_t)atomic_load_explicit(
-		&t->stream_cnt.num_stream_failed, memory_order_relaxed);
-	out->byt_mux_recv = (uint_least64_t)atomic_load_explicit(
-		&t->traffic_cnt.byt_mux_recv, memory_order_relaxed);
-	out->byt_mux_sent = (uint_least64_t)atomic_load_explicit(
-		&t->traffic_cnt.byt_mux_sent, memory_order_relaxed);
-	out->byt_push_recv = (uint_least64_t)atomic_load_explicit(
-		&t->traffic_cnt.byt_push_recv, memory_order_relaxed);
-	out->byt_push_sent = (uint_least64_t)atomic_load_explicit(
-		&t->traffic_cnt.byt_push_sent, memory_order_relaxed);
-#else /* WITH_THREADS */
-	out->num_stream_opened = t->stream_cnt.num_stream_opened;
-	out->num_stream_accepted = t->stream_cnt.num_stream_accepted;
-	out->num_stream_fastopen = t->stream_cnt.num_stream_fastopen;
-	out->num_stream_established = t->stream_cnt.num_stream_established;
-	out->num_stream_succeeded = t->stream_cnt.num_stream_succeeded;
-	out->num_stream_failed = t->stream_cnt.num_stream_failed;
-	out->byt_mux_recv = t->traffic_cnt.byt_mux_recv;
-	out->byt_mux_sent = t->traffic_cnt.byt_mux_sent;
-	out->byt_push_recv = t->traffic_cnt.byt_push_recv;
-	out->byt_push_sent = t->traffic_cnt.byt_push_sent;
-#endif /* WITH_THREADS */
+	out->num_stream_opened = TPUB_LOAD(t->stream_cnt.num_stream_opened);
+	out->num_stream_accepted = TPUB_LOAD(t->stream_cnt.num_stream_accepted);
+	out->num_stream_fastopen = TPUB_LOAD(t->stream_cnt.num_stream_fastopen);
+	out->num_stream_established =
+		TPUB_LOAD(t->stream_cnt.num_stream_established);
+	out->num_stream_succeeded =
+		TPUB_LOAD(t->stream_cnt.num_stream_succeeded);
+	out->num_stream_failed = TPUB_LOAD(t->stream_cnt.num_stream_failed);
+	out->byt_mux_recv = TPUB_LOAD(t->traffic_cnt.byt_mux_recv);
+	out->byt_mux_sent = TPUB_LOAD(t->traffic_cnt.byt_mux_sent);
+	out->byt_push_recv = TPUB_LOAD(t->traffic_cnt.byt_push_recv);
+	out->byt_push_sent = TPUB_LOAD(t->traffic_cnt.byt_push_sent);
 	out->pkt_dgram_sent = TPUB_LOAD(t->dgram_cnt.pkt_dgram_sent);
 	out->pkt_dgram_recv = TPUB_LOAD(t->dgram_cnt.pkt_dgram_recv);
 	out->pkt_dgram_dropped = TPUB_LOAD(t->dgram_cnt.pkt_dgram_dropped);
@@ -2455,15 +2415,8 @@ void tunnel_stats(const struct tunnel *t, struct tunnel_stats *restrict out)
 	out->bdp_rx = snap.bdp_rx;
 	out->bdp_tx = snap.bdp_tx;
 	out->last_changed = TPUB_LOAD(t->last_changed);
-#if WITH_THREADS
-	out->num_streams = (size_t)atomic_load_explicit(
-		&t->stream_cnt.num_streams, memory_order_relaxed);
-	out->num_stream_halfopen = (size_t)atomic_load_explicit(
-		&t->stream_cnt.num_stream_halfopen, memory_order_relaxed);
-#else /* WITH_THREADS */
-	out->num_streams = t->stream_cnt.num_streams;
-	out->num_stream_halfopen = t->stream_cnt.num_stream_halfopen;
-#endif /* WITH_THREADS */
+	out->num_streams = TPUB_LOAD(t->stream_cnt.num_streams);
+	out->num_stream_halfopen = TPUB_LOAD(t->stream_cnt.num_stream_halfopen);
 	struct tunnel_final_counters cnt;
 	tunnel_load_counters(t, &cnt);
 	out->num_stream_opened = cnt.num_stream_opened;
@@ -2491,10 +2444,14 @@ void tunnel_stats(const struct tunnel *t, struct tunnel_stats *restrict out)
 	out->send_buffered_frames =
 		TPUB_LOAD(t->buf_gauge.send_buffered_frames);
 	out->unacked_frames = TPUB_LOAD(t->buf_gauge.unacked_frames);
-	for (size_t i = 0; i < ARRAY_SIZE(t->stream_establish_ns); i++) {
+	const size_t ring = ARRAY_SIZE(out->stream_establish_ns);
+	const size_t n = MIN(cnt.stream_establish_count, ring);
+	for (size_t i = 0; i < n; i++) {
 		out->stream_establish_ns[i] =
 			TPUB_LOAD(t->stream_establish_ns[i]);
 	}
+	memset(out->stream_establish_ns + n, 0,
+	       (ring - n) * sizeof(out->stream_establish_ns[0]));
 }
 
 void tunnel_open_stream(struct tunnel *t, const int fd)

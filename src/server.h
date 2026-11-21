@@ -394,18 +394,21 @@ void server_stop(struct server *s);
  * s->conf since a reload may have replaced it. */
 void server_free(struct server *s);
 
+enum tunnel_latency_scope {
+	TUNNEL_LATENCY_NONE,
+	TUNNEL_LATENCY_ALL,
+	TUNNEL_LATENCY_IDENTIFIED,
+};
+
 /* Allocate approximate server statistics (caller frees); NULL on OOM (logged).
  * Fields and tunnels are sampled independently and may reflect different
  * updates; no coherent cross-field snapshot is guaranteed.
  *
- * @p want_tunnel_latency additionally derives each tunnel's own
- * stream_establish_p50/p90/p99 from its latency ring, which sorts up to
- * TUNNEL_ESTABLISH_RING_SIZE samples per tunnel on the server thread.  Only GET
- * /metrics exposes those per-tunnel percentiles; every other caller passes
- * false and leaves the fields zero.  The merged process-wide percentiles are
- * always derived -- /stats reports them too. */
-struct server_stats *
-server_stats(const struct server *restrict s, bool want_tunnel_latency);
+ * @p latency selects which tunnels get their own stream_establish_p50/p90/p99.
+ * GET /metrics requests these only for tunnels with a peer identity.
+ * Process-wide percentiles always include samples from all tunnels. */
+struct server_stats *server_stats(
+	const struct server *restrict s, enum tunnel_latency_scope latency);
 
 /* Report forwarding listeners that currently have no established tunnel to
  * forward over (e.g. the peer is unreachable).  For each such listener @p cb is

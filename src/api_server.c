@@ -470,7 +470,8 @@ handle_stats(struct api_ctx *restrict ctx, const bool stateless, char *query)
 
 	struct server *const restrict s = ctx->s;
 	const struct config *const restrict conf = s->conf;
-	struct server_stats *const restrict stats = server_stats(s, false);
+	struct server_stats *const restrict stats =
+		server_stats(s, TUNNEL_LATENCY_NONE);
 	if (stats == NULL) {
 		respond_status(ctx, HTTP_INTERNAL_SERVER_ERROR);
 		return;
@@ -1138,7 +1139,8 @@ static void handle_metrics(struct api_ctx *restrict ctx)
 	struct server *const restrict s = ctx->s;
 	/* The only route exposing the per-tunnel establishment-latency
 	 * quantiles, so the only one that pays to derive them. */
-	struct server_stats *const restrict stats = server_stats(s, true);
+	struct server_stats *const restrict stats =
+		server_stats(s, TUNNEL_LATENCY_IDENTIFIED);
 	if (stats == NULL) {
 		respond_status(ctx, HTTP_INTERNAL_SERVER_ERROR);
 		return;

@@ -619,7 +619,7 @@ T_DECLARE_CASE(test_tunnel_new_close_no_start)
 	int fds[2];
 	T_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
 
-	/* A zero-initialised server is safe for the no-start close path:
+	/* A zero-initialized server is safe for the no-start close path:
 	 * tunnel_close never touches srv->disp/loop when !t->started, and stats
 	 * are read via pre-captured pointers. */
 	struct server srv;
@@ -1273,7 +1273,7 @@ T_DECLARE_CASE(test_tunnel_reconnect_backoff_skips_fast_rungs_when_unreachable)
 	};
 
 	/* Deliberately not started: tunnel_new leaves the loop and the backoff
-	 * timer initialised, and with no thread behind them the backoff state is
+	 * timer initialized, and with no thread behind them the backoff state is
 	 * this thread's alone to drive and read. */
 	struct tunnel *const t = tunnel_new(&ctx, &opts);
 	T_CHECK(t != NULL);
@@ -1775,7 +1775,7 @@ T_DECLARE_CASE(test_tunnel_reload_null_addr_disables_reconnect)
 
 /* num_reconnects counts dials, not schedulings: a backoff that a shutdown or a
  * reload-disabled reconnect cancels before it fires never dialed anything. */
-T_DECLARE_CASE(test_tunnel_reconnect_count_skips_cancelled_backoff)
+T_DECLARE_CASE(test_tunnel_reconnect_count_skips_canceled_backoff)
 {
 	struct server srv;
 	memset(&srv, 0, sizeof(srv));
@@ -1804,7 +1804,7 @@ T_DECLARE_CASE(test_tunnel_reconnect_count_skips_cancelled_backoff)
 		.cnt = &cnts,
 	};
 
-	/* Cancelled by tunnel_shutdown's task. */
+	/* Canceled by tunnel_shutdown's task. */
 	struct tunnel *const t_shut = tunnel_new(&ctx, &opts);
 	T_CHECK(t_shut != NULL);
 	tunnel_initial_connect_task(t_shut);
@@ -1814,7 +1814,7 @@ T_DECLARE_CASE(test_tunnel_reconnect_count_skips_cancelled_backoff)
 	const uint_least64_t shut_count = test_num_reconnects(t_shut);
 	tunnel_close(t_shut);
 
-	/* Cancelled by a reload that disables reconnect. */
+	/* Canceled by a reload that disables reconnect. */
 	struct tunnel *const t_reload = tunnel_new(&ctx, &opts);
 	T_CHECK(t_reload != NULL);
 	tunnel_initial_connect_task(t_reload);
@@ -2354,6 +2354,22 @@ T_DECLARE_CASE(test_tunnel_stats_initial_zero)
 	/* tunnel_stats snapshots into the local stats, so it is safe to tear the
 	 * tunnel down before asserting on the captured copy. */
 	struct tunnel_stats stats;
+	/* A writer publishes the count after storing a sample. Simulate a
+	 * store beyond the captured count and reuse a nonzero destination. */
+	const size_t last = ARRAY_SIZE(t->stream_establish_ns) - 1;
+	TPUB_STORE(t->stream_establish_ns[0], 99);
+	memset(stats.stream_establish_ns, 1, sizeof(stats.stream_establish_ns));
+	tunnel_stats(t, &stats);
+	const int_least64_t empty_first = stats.stream_establish_ns[0];
+	handle_stream_established(t, 42);
+	TPUB_STORE(t->stream_establish_ns[1], 99);
+	tunnel_stats(t, &stats);
+	const int_least64_t first = stats.stream_establish_ns[0];
+	const int_least64_t next = stats.stream_establish_ns[1];
+	const int_least64_t tail = stats.stream_establish_ns[last];
+	for (size_t i = 1; i <= last + 1; i++) {
+		handle_stream_established(t, (int_fast64_t)i);
+	}
 	tunnel_stats(t, &stats);
 
 	tunnel_close(t);
@@ -2362,6 +2378,12 @@ T_DECLARE_CASE(test_tunnel_stats_initial_zero)
 	ev_loop_destroy(loop);
 #endif
 
+	T_EXPECT_EQ(empty_first, (int_least64_t)0);
+	T_EXPECT_EQ(first, (int_least64_t)42);
+	T_EXPECT_EQ(next, (int_least64_t)0);
+	T_EXPECT_EQ(tail, (int_least64_t)0);
+	T_EXPECT_EQ(stats.stream_establish_ns[0], (int_least64_t)(last + 1));
+	T_EXPECT_EQ(stats.stream_establish_ns[last], (int_least64_t)last);
 	T_EXPECT_EQ(stats.num_streams, (size_t)0);
 	T_EXPECT_EQ(stats.num_stream_opened, (uint_least64_t)0);
 	T_EXPECT_EQ(stats.byt_mux_recv, (uint_least64_t)0);
@@ -4653,7 +4675,7 @@ T_DECLARE_CASE(test_tunnel_close_final_waits_out_a_full_ring)
 
 /* Failure is held inside the producing task until the owner has disconnected
  * the relay and tried teardown behind a full tunnel ring. The queued terminal
- * task must be cancelled by the close, which must still join without deadlock. */
+ * task must be canceled by the close, which must still join without deadlock. */
 T_DECLARE_CASE(test_tunnel_relay_oom_concurrent_owner_teardown)
 {
 #if !WITH_THREADS
@@ -4890,7 +4912,8 @@ T_DECLARE_CASE(test_server_stats_uses_actual_pool_membership)
 			/* A standalone dial-out may itself be pooled. */
 			srv.mux_tunnel = t;
 		}
-		struct server_stats *const stats = server_stats(&srv, true);
+		struct server_stats *const stats =
+			server_stats(&srv, TUNNEL_LATENCY_ALL);
 		if (stats != NULL) {
 			counts[i] = stats->num_tunnels;
 			opened[i] = stats->num_stream_opened;
@@ -4932,7 +4955,7 @@ static const struct testing_suite suite[] = {
 #if WITH_TLS
 	T_CASE(test_tunnel_reload_clears_tls_context_for_next_connection),
 #endif
-	T_CASE(test_tunnel_reconnect_count_skips_cancelled_backoff),
+	T_CASE(test_tunnel_reconnect_count_skips_canceled_backoff),
 	T_CASE(test_tunnel_reconnect_count_includes_demand_redial),
 	T_CASE(test_tunnel_reconnect_on_transport_lost),
 	T_CASE(test_tunnel_reconnect_after_connect_timeout),

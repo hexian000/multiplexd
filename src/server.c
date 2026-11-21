@@ -3232,12 +3232,18 @@ static void percentiles_from_samples(
 	out->pmax = samples[n - 1];
 }
 
-/* Fill each tunnel's own p50/p90/p99 fields from its latency ring.  The ring is
- * fixed-size, so this needs no allocation and cannot fail. */
-static void calc_tunnel_percentiles(struct server_stats *restrict out)
+/* Derive p50/p90/p99 for the selected tunnels. The fixed-size ring fits
+ * in a stack buffer. */
+static void calc_tunnel_percentiles(
+	struct server_stats *restrict out,
+	const enum tunnel_latency_scope latency)
 {
 	for (size_t i = 0; i < out->num_tunnels; i++) {
 		struct tunnel_stats *const restrict ts = &out->tunnels[i];
+		if (latency == TUNNEL_LATENCY_IDENTIFIED &&
+		    ts->peer_identity == NULL) {
+			continue;
+		}
 		const size_t ring = ARRAY_SIZE(ts->stream_establish_ns);
 		const size_t n = MIN(ts->stream_establish_count, ring);
 		if (n == 0) {
@@ -3245,9 +3251,7 @@ static void calc_tunnel_percentiles(struct server_stats *restrict out)
 		}
 		int_fast64_t samples[TUNNEL_ESTABLISH_RING_SIZE];
 		for (size_t j = 0; j < n; j++) {
-			const size_t idx =
-				(ts->stream_establish_count - j - 1) % ring;
-			samples[j] = ts->stream_establish_ns[idx];
+			samples[j] = ts->stream_establish_ns[j];
 		}
 		struct latency_percentiles p;
 		percentiles_from_samples(samples, n, &p);
@@ -3284,9 +3288,7 @@ static size_t calc_stream_percentiles(struct server_stats *restrict out)
 		const size_t ring = ARRAY_SIZE(ts->stream_establish_ns);
 		const size_t count = MIN(ts->stream_establish_count, ring);
 		for (size_t j = 0; j < count; j++) {
-			const size_t idx =
-				(ts->stream_establish_count - j - 1) % ring;
-			samples[n++] = ts->stream_establish_ns[idx];
+			samples[n++] = ts->stream_establish_ns[j];
 		}
 	}
 	struct latency_percentiles p;
@@ -3299,8 +3301,9 @@ static size_t calc_stream_percentiles(struct server_stats *restrict out)
 	return n;
 }
 
-struct server_stats *
-server_stats(const struct server *restrict s, const bool want_tunnel_latency)
+struct server_stats *server_stats(
+	const struct server *restrict s,
+	const enum tunnel_latency_scope latency)
 {
 	const size_t n = server_snapshot_cap(s);
 	struct server_stats *out =
@@ -3389,9 +3392,8 @@ server_stats(const struct server *restrict s, const bool want_tunnel_latency)
 	/* Aggregate stream and traffic counters over every snapshotted tunnel.
 	 * Every accepted tunnel is already in out->tunnels[] (as a pool member or
 	 * an unmatched-accepted entry), so the totals are summed from it rather
-	 * than by sampling tunnels again: each tunnel_stats call copies the ~2 KB
-	 * snapshot incl. the 256-entry latency ring, and summing the rows keeps
-	 * the totals consistent with them. */
+	 * than by sampling tunnels again. Summing the rows also keeps the totals
+	 * consistent with them. */
 	for (size_t i = 0; i < out->num_tunnels; i++) {
 		const struct tunnel_stats *const ts = &out->tunnels[i];
 		out->num_streams += ts->num_streams;
@@ -3422,8 +3424,8 @@ server_stats(const struct server *restrict s, const bool want_tunnel_latency)
 		out->num_flows += ts->num_flows;
 	}
 
-	if (want_tunnel_latency) {
-		calc_tunnel_percentiles(out);
+	if (latency != TUNNEL_LATENCY_NONE) {
+		calc_tunnel_percentiles(out, latency);
 	}
 	out->stream_establish_count = calc_stream_percentiles(out);
 	out->evlog = &s->evlog;

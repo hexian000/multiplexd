@@ -304,8 +304,8 @@ struct tunnel_stats {
 	size_t stream_establish_count;
 	int_least64_t stream_establish_ns[TUNNEL_ESTABLISH_RING_SIZE];
 	/* Percentiles (ns) over stream_establish_ns; valid when
-	 * stream_establish_count > 0 and server_stats() was asked for them via
-	 * want_tunnel_latency, else zero. */
+	 * stream_establish_count > 0 and server_stats() requested them for this
+	 * tunnel, else zero. */
 	int_least64_t stream_establish_p50;
 	int_least64_t stream_establish_p90;
 	int_least64_t stream_establish_p99;

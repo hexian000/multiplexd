@@ -41,6 +41,38 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Measure the work the receive loop submits to the real HTTP parsers. */
+static struct {
+	size_t request_calls, request_bytes;
+	size_t header_calls, header_bytes;
+} g_http_work;
+
+static char *
+api_test_http_parse(char *restrict buf, struct http_message *restrict msg)
+{
+	g_http_work.request_calls++;
+	g_http_work.request_bytes += strlen(buf);
+	return http_parse(buf, msg);
+}
+
+static char *api_test_http_parsehdr(
+	char *restrict buf, char **restrict key, char **restrict value)
+{
+	g_http_work.header_calls++;
+	g_http_work.header_bytes += strlen(buf);
+	return http_parsehdr(buf, key, value);
+}
+
+static enum tunnel_latency_scope g_stats_latency_scope;
+
+static struct server_stats *api_test_server_stats(
+	const struct server *restrict s,
+	const enum tunnel_latency_scope latency)
+{
+	g_stats_latency_scope = latency;
+	return server_stats(s, latency);
+}
+
 /* Include the API implementation to observe request storage at destruction and
  * reuse, and to fire its real timeout callback without waiting 30 seconds. */
 static void api_test_free(void *ptr);
@@ -49,7 +81,13 @@ static void *api_test_realloc(void *ptr, size_t size);
 #define free api_test_free
 #define malloc api_test_malloc
 #define realloc api_test_realloc
+#define http_parse api_test_http_parse
+#define http_parsehdr api_test_http_parsehdr
+#define server_stats(s, latency) api_test_server_stats((s), (latency))
 #include "api_server.c"
+#undef server_stats
+#undef http_parsehdr
+#undef http_parse
 #include "utils/buffer.h"
 #undef realloc
 #undef malloc
@@ -134,45 +172,6 @@ time_t time(time_t *tloc)
 	}
 	return now;
 }
-
-#if API_TEST_WRAP_HTTP
-/* Delegate to the real parsers while measuring how often the receive loop
- * submits incomplete prefixes. Linker wrapping preserves their implementation
- * in the shared csnippets library. */
-static struct {
-	size_t request_calls, request_bytes;
-	size_t header_calls, header_bytes;
-} g_http_work;
-
-char *test_real_http_parse(
-	char *restrict buf,
-	struct http_message *restrict msg) __asm__("__real_http_parse");
-char *test_real_http_parsehdr(
-	char *restrict buf, char **restrict key,
-	char **restrict value) __asm__("__real_http_parsehdr");
-char *test_wrap_http_parse(
-	char *restrict buf,
-	struct http_message *restrict msg) __asm__("__wrap_http_parse");
-char *test_wrap_http_parsehdr(
-	char *restrict buf, char **restrict key,
-	char **restrict value) __asm__("__wrap_http_parsehdr");
-
-char *
-test_wrap_http_parse(char *restrict buf, struct http_message *restrict msg)
-{
-	g_http_work.request_calls++;
-	g_http_work.request_bytes += strlen(buf);
-	return test_real_http_parse(buf, msg);
-}
-
-char *test_wrap_http_parsehdr(
-	char *restrict buf, char **restrict key, char **restrict value)
-{
-	g_http_work.header_calls++;
-	g_http_work.header_bytes += strlen(buf);
-	return test_real_http_parsehdr(buf, key, value);
-}
-#endif /* API_TEST_WRAP_HTTP */
 
 /* Constants */
 
@@ -1760,7 +1759,7 @@ T_DECLARE_CASE(test_request_too_large)
 		goto cleanup;
 	}
 	/* Accept either a 413 or a connection reset before the response could be
-	 * read; aborting the oversized request is valid server behaviour. */
+	 * read; aborting the oversized request is valid server behavior. */
 	const int status = parse_status(rctx.buf);
 	/* Tear down before asserting so a failing T_EXPECT can't skip cleanup
 	 * (status is captured above; rctx.buf is a stack buffer, safe afterward). */
@@ -2233,7 +2232,8 @@ T_DECLARE_CASE(test_server_stats_dedups_mux_tunnel_in_identity_pool)
 		T_CHECK(slot == NULL);
 	}
 
-	struct server_stats *const snap = server_stats(&fx.srv, true);
+	struct server_stats *const snap =
+		server_stats(&fx.srv, TUNNEL_LATENCY_ALL);
 	const size_t num_tunnels = snap != NULL ? snap->num_tunnels : 0;
 	free(snap);
 	fx.srv.mux_tunnel = NULL; /* still owned by the registry */
@@ -2465,7 +2465,7 @@ T_DECLARE_CASE(test_metrics_escapes_special_chars_in_identity)
 	T_CLEANUP(apifx_cleanup, &fx);
 
 	/* Exercises every escape class: quote, newline, backslash (all
-	 * Prometheus-legal) plus TAB, CR and a full ANSI colour sequence, whose
+	 * Prometheus-legal) plus TAB, CR and a full ANSI color sequence, whose
 	 * ESC is the byte that drives the reader's terminal. */
 	static const char evil_id[] = "a\"b\nc\\d\te\rf\x1b[31m";
 	fx.srv.identities = table_new(&(struct table_opts){
@@ -2968,8 +2968,10 @@ T_DECLARE_CASE(test_metrics_anonymous_tunnel_counted_in_totals_only)
 	COUNTER_ADD(tunnel_session(named)->cnt.stream.num_stream_opened, 4);
 
 	struct resp_wait_ctx rctx;
+	g_stats_latency_scope = TUNNEL_LATENCY_NONE;
 	T_CALL_SUBCASE(assert_exchange, &fx, &rctx, REQ_METRICS_GET);
 	apifx_teardown(&fx);
+	T_EXPECT_EQ(g_stats_latency_scope, TUNNEL_LATENCY_IDENTIFIED);
 	T_EXPECT_EQ(parse_status(rctx.buf), 200);
 	/* Only the identified tunnel is labeled; the anonymous one has index 1. */
 	T_EXPECT(resp_contains(
@@ -4597,9 +4599,7 @@ T_DECLARE_CASE(test_fragmented_request_line_parsed_once)
 	(void)snprintf(
 		request, sizeof(request),
 		"\r\n\r\nGET /%s HTTP/1.1\r\nHost: localhost\r\n\r\n", path);
-#if API_TEST_WRAP_HTTP
 	memset(&g_http_work, 0, sizeof(g_http_work));
-#endif
 	/* Reuse the connection to exercise the scan cursor's reset too. Every
 	 * CRLF is split across receives, including the leading empty lines. */
 	for (size_t i = 0; i < 2; i++) {
@@ -4608,7 +4608,6 @@ T_DECLARE_CASE(test_fragmented_request_line_parsed_once)
 		T_EXPECT_EQ(parse_status(rctx.buf), 404);
 	}
 	apifx_teardown(&fx);
-#if API_TEST_WRAP_HTTP
 	T_EXPECT_EQ(g_http_work.request_calls, (size_t)2);
 	T_EXPECT_EQ(
 		g_http_work.request_bytes,
@@ -4617,7 +4616,6 @@ T_DECLARE_CASE(test_fragmented_request_line_parsed_once)
 	T_EXPECT_EQ(
 		g_http_work.header_bytes,
 		2 * strlen("Host: localhost\r\n\r\n"));
-#endif /* API_TEST_WRAP_HTTP */
 }
 
 T_DECLARE_CASE(test_fragmented_header_line_parsed_once)
@@ -4633,21 +4631,17 @@ T_DECLARE_CASE(test_fragmented_header_line_parsed_once)
 		request, sizeof(request),
 		"GET /healthy HTTP/1.1\r\nHost: localhost\r\nX-Padding: %s\r\n\r\n",
 		padding);
-#if API_TEST_WRAP_HTTP
 	memset(&g_http_work, 0, sizeof(g_http_work));
-#endif
 	struct resp_wait_ctx rctx;
 	T_CALL_SUBCASE(assert_fragmented_exchange, &fx, &rctx, request);
 	apifx_teardown(&fx);
 	T_EXPECT_EQ(parse_status(rctx.buf), 200);
-#if API_TEST_WRAP_HTTP
 	T_EXPECT_EQ(g_http_work.header_calls, (size_t)3);
 	T_EXPECT_EQ(g_http_work.request_calls, (size_t)1);
 	T_EXPECT_EQ(
 		g_http_work.header_bytes,
 		strlen("Host: localhost\r\nX-Padding: \r\n\r\n") +
 			strlen(padding));
-#endif
 }
 
 /* The NUL arrives in a later read than the partial line it belongs to, so

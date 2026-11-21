@@ -79,9 +79,11 @@ static struct {
 } latency_snapshots[2];
 
 struct server_stats *test_real_server_stats(
-	const struct server *s, bool latency) __asm__("__real_server_stats");
+	const struct server *s,
+	enum tunnel_latency_scope latency) __asm__("__real_server_stats");
 struct server_stats *test_wrap_server_stats(
-	const struct server *s, bool latency) __asm__("__wrap_server_stats");
+	const struct server *s,
+	enum tunnel_latency_scope latency) __asm__("__wrap_server_stats");
 void test_real_tunnel_stats(
 	const struct tunnel *t,
 	struct tunnel_stats *out) __asm__("__real_tunnel_stats");
@@ -91,8 +93,8 @@ void test_wrap_tunnel_stats(
 char *test_real_strdup(const char *s) __asm__("__real_strdup");
 char *test_wrap_strdup(const char *s) __asm__("__wrap_strdup");
 
-struct server_stats *
-test_wrap_server_stats(const struct server *s, bool latency)
+struct server_stats *test_wrap_server_stats(
+	const struct server *s, enum tunnel_latency_scope latency)
 {
 	if (s == fail_stats_server) {
 		return NULL;
@@ -1017,7 +1019,8 @@ struct wait_stats {
 static struct wait_stats wait_stats_snapshot(const struct server *restrict s)
 {
 	struct wait_stats st = { 0 };
-	struct server_stats *const restrict snap = server_stats(s, false);
+	struct server_stats *const restrict snap =
+		server_stats(s, TUNNEL_LATENCY_NONE);
 	if (snap != NULL) {
 		st.available = true;
 		st.num_established_sessions = snap->num_sessions;
@@ -2117,8 +2120,10 @@ T_DECLARE_CASE(test_server_lossymux_udp_roundtrip)
 	const bool forward = udp_roundtrip(&fx, fx.tcp_port_b, "forward");
 	const bool reverse = udp_roundtrip(&fx, fx.tcp_port_a, "reverse");
 
-	struct server_stats *const sa = server_stats(fx.srv_a, false);
-	struct server_stats *const sb = server_stats(fx.srv_b, false);
+	struct server_stats *const sa =
+		server_stats(fx.srv_a, TUNNEL_LATENCY_NONE);
+	struct server_stats *const sb =
+		server_stats(fx.srv_b, TUNNEL_LATENCY_NONE);
 	T_CHECK(sa != NULL && sb != NULL);
 	const uint_least64_t a_sent = sa->pkt_dgram_sent;
 	const uint_least64_t a_recv = sa->pkt_dgram_recv;
@@ -2150,8 +2155,10 @@ T_DECLARE_CASE(test_server_lossymux_udp_empty_roundtrip)
 	}
 	const bool forward = udp_roundtrip(&fx, fx.tcp_port_b, "");
 	const bool reverse = udp_roundtrip(&fx, fx.tcp_port_a, "");
-	struct server_stats *const sa = server_stats(fx.srv_a, false);
-	struct server_stats *const sb = server_stats(fx.srv_b, false);
+	struct server_stats *const sa =
+		server_stats(fx.srv_a, TUNNEL_LATENCY_NONE);
+	struct server_stats *const sb =
+		server_stats(fx.srv_b, TUNNEL_LATENCY_NONE);
 	T_CHECK(sa != NULL && sb != NULL);
 	const uint_least64_t a_sent = sa->pkt_dgram_sent;
 	const uint_least64_t a_recv = sa->pkt_dgram_recv;
@@ -2224,10 +2231,12 @@ T_DECLARE_CASE(test_server_force_close_folds_tunnel_counters)
 		FIXTURE_FATAL(&fx, "wait_for_streams_ready failed");
 	}
 
-	struct server_stats *const before = server_stats(fx.srv_b, true);
+	struct server_stats *const before =
+		server_stats(fx.srv_b, TUNNEL_LATENCY_ALL);
 	if (before == NULL) {
 		(void)close(cl);
-		FIXTURE_FATAL(&fx, "server_stats(before, true) OOM");
+		FIXTURE_FATAL(
+			&fx, "server_stats(before, TUNNEL_LATENCY_ALL) OOM");
 	}
 	const uint_least64_t live_mux_recv = before->traffic_byt_mux_recv;
 	const uint_least64_t live_mux_sent = before->traffic_byt_mux_sent;
@@ -2244,10 +2253,12 @@ T_DECLARE_CASE(test_server_force_close_folds_tunnel_counters)
 
 	/* Force-close srv_b; its mux_tunnel is swept and its bytes folded. */
 	server_stop(fx.srv_b);
-	struct server_stats *const after = server_stats(fx.srv_b, true);
+	struct server_stats *const after =
+		server_stats(fx.srv_b, TUNNEL_LATENCY_ALL);
 	if (after == NULL) {
 		(void)close(cl);
-		FIXTURE_FATAL(&fx, "server_stats(after, true) OOM");
+		FIXTURE_FATAL(
+			&fx, "server_stats(after, TUNNEL_LATENCY_ALL) OOM");
 	}
 	const uint_least64_t folded_mux_recv = after->traffic_byt_mux_recv;
 	const uint_least64_t folded_mux_sent = after->traffic_byt_mux_sent;
@@ -2298,7 +2309,8 @@ T_DECLARE_CASE(test_server_owned_tunnel_survives_routing_slot_removal)
 	}
 	struct tunnel *const t = fx.srv_b->mux_tunnel;
 	fx.srv_b->mux_tunnel = NULL;
-	struct server_stats *const stats = server_stats(fx.srv_b, false);
+	struct server_stats *const stats =
+		server_stats(fx.srv_b, TUNNEL_LATENCY_NONE);
 	const size_t count = stats != NULL ? stats->num_tunnels : 0;
 	const bool found = stats != NULL && stats->num_tunnels == 1 &&
 			   stats->tunnels[0].tunnel_index == tunnel_index(t);
@@ -2337,7 +2349,8 @@ T_DECLARE_CASE(test_server_snapshot_cap_allows_many_tunnels)
 		}
 	}
 	const size_t registry_count = table_size(fx.srv.live_tunnels);
-	struct server_stats *const stats = server_stats(&fx.srv, false);
+	struct server_stats *const stats =
+		server_stats(&fx.srv, TUNNEL_LATENCY_NONE);
 	const size_t count = stats != NULL ? stats->num_tunnels : 0;
 	size_t accepted = 0;
 	size_t dialed = 0;
@@ -3692,7 +3705,7 @@ T_DECLARE_CASE(test_server_reload_rolls_back_new_listener_on_retained_peer)
 static size_t
 count_pooled_tunnels(const struct server *restrict s, const char *restrict id)
 {
-	struct server_stats *const stats = server_stats(s, true);
+	struct server_stats *const stats = server_stats(s, TUNNEL_LATENCY_ALL);
 	if (stats == NULL) {
 		return SIZE_MAX;
 	}
@@ -3832,7 +3845,8 @@ T_DECLARE_CASE(test_server_reload_removes_identity_peer_closes_tunnel)
 
 	/* No loop iteration has run since reload, so disappearance here comes
 	 * from identity_listener_discard(), not asynchronous drain dispatch. */
-	struct server_stats *const after = server_stats(fx.srv_a, true);
+	struct server_stats *const after =
+		server_stats(fx.srv_a, TUNNEL_LATENCY_ALL);
 	const size_t num_tunnels_after =
 		after != NULL ? after->num_tunnels : SIZE_MAX;
 	free(after);
@@ -4559,7 +4573,8 @@ T_DECLARE_CASE(test_server_identity_pool_holds_concurrent_tunnels_same_peer)
 
 	/* Snapshot the pool state (whatever it is, even after a wait timeout)
 	 * before any cleanup runs below. */
-	struct server_stats *const stats = server_stats(srv_a, true);
+	struct server_stats *const stats =
+		server_stats(srv_a, TUNNEL_LATENCY_ALL);
 	if (stats != NULL) {
 		for (size_t i = 0; i < stats->num_tunnels; i++) {
 			if (stats->tunnels[i].peer_identity != NULL &&
@@ -4746,7 +4761,8 @@ T_DECLARE_CASE(test_server_reload_drops_two_identity_peers_no_uaf)
 	/* Sampled with no loop iteration in between: the discard ran
 	 * synchronously inside server_apply_config. */
 	{
-		struct server_stats *const after = server_stats(srv_a, true);
+		struct server_stats *const after =
+			server_stats(srv_a, TUNNEL_LATENCY_ALL);
 		num_tunnels_after =
 			after != NULL ? after->num_tunnels : SIZE_MAX;
 		free(after);
@@ -4992,7 +5008,8 @@ struct plaintext_reload_wait_ctx {
 static int plaintext_reload_connected(void *ptr)
 {
 	const struct plaintext_reload_wait_ctx *const ctx = ptr;
-	struct server_stats *const stats = server_stats(ctx->fx->srv_b, false);
+	struct server_stats *const stats =
+		server_stats(ctx->fx->srv_b, TUNNEL_LATENCY_NONE);
 	if (stats == NULL) {
 		return -1;
 	}
@@ -5035,7 +5052,8 @@ T_DECLARE_CASE(test_server_reload_tls_to_plaintext_reconnects_retained_tunnel)
 		FIXTURE_FATAL(&fx, "TLS session setup failed");
 	}
 	struct tunnel *const retained = fx.srv_b->mux_tunnel;
-	struct server_stats *const before = server_stats(fx.srv_b, false);
+	struct server_stats *const before =
+		server_stats(fx.srv_b, TUNNEL_LATENCY_NONE);
 	if (before == NULL) {
 		FIXTURE_FATAL(&fx, "TLS session stats failed");
 	}
@@ -6514,6 +6532,9 @@ T_DECLARE_CASE(test_server_stream_percentiles_exact_wrapped_merge)
 		T_FATAL("offline fixture setup failed");
 	}
 	struct server *const srv = &fx.srv;
+	struct identity_listener pool = { .peer_identity = "peer",
+					  .num_tunnels = 1 };
+	fx.owned[1].pool = &pool;
 	latency_snapshots[0].tunnel = srv->mux_tunnel;
 	latency_snapshots[1].tunnel = fx.accepted;
 	struct tunnel_stats *const short_ring = &latency_snapshots[0].stats;
@@ -6530,17 +6551,25 @@ T_DECLARE_CASE(test_server_stream_percentiles_exact_wrapped_merge)
 		wrapped->stream_establish_ns[i % TUNNEL_ESTABLISH_RING_SIZE] =
 			(int_least64_t)(i - 2) * 10;
 	}
-	struct server_stats *const stats = server_stats(srv, true);
-	struct server_stats *const plain = server_stats(srv, false);
+	struct server_stats *const stats =
+		server_stats(srv, TUNNEL_LATENCY_ALL);
+	struct server_stats *const plain =
+		server_stats(srv, TUNNEL_LATENCY_NONE);
+	struct server_stats *const identified =
+		server_stats(srv, TUNNEL_LATENCY_IDENTIFIED);
 	latency_snapshots[0].tunnel = NULL;
 	latency_snapshots[1].tunnel = NULL;
 	offline_fixture_free(&fx);
 	/* Capture everything and free snapshots before failure-capable checks. */
-	const bool sampled = stats != NULL && plain != NULL;
+	const bool sampled =
+		stats != NULL && plain != NULL && identified != NULL;
 	struct server_stats result = { 0 };
 	struct tunnel_stats tunnels[2] = { 0 };
 	bool plain_zero = false;
-	if (sampled && stats->num_tunnels == 2 && plain->num_tunnels == 2) {
+	int_least64_t identified_p50[2] = { -1, -1 };
+	int_least64_t process_p50 = -1;
+	if (sampled && stats->num_tunnels == 2 && plain->num_tunnels == 2 &&
+	    identified->num_tunnels == 2) {
 		result = *stats;
 		for (size_t i = 0; i < stats->num_tunnels; i++) {
 			const size_t which =
@@ -6548,13 +6577,22 @@ T_DECLARE_CASE(test_server_stream_percentiles_exact_wrapped_merge)
 					0 :
 					1;
 			tunnels[which] = stats->tunnels[i];
+			const struct tunnel_stats *const ts =
+				&identified->tunnels[i];
+			identified_p50[ts->peer_identity != NULL] =
+				ts->stream_establish_p50;
 		}
+		process_p50 = identified->stream_establish_p50;
 		plain_zero = plain->tunnels[0].stream_establish_p50 == 0 &&
 			     plain->tunnels[1].stream_establish_p50 == 0;
 	}
+	free(identified);
 	free(stats);
 	free(plain);
 	T_EXPECT(sampled);
+	T_EXPECT_EQ(process_p50, (int_least64_t)1260);
+	T_EXPECT_EQ(identified_p50[0], (int_least64_t)0);
+	T_EXPECT_EQ(identified_p50[1], (int_least64_t)1290);
 	T_EXPECT_EQ(result.stream_establish_count, (size_t)261);
 	T_EXPECT_EQ(result.stream_establish_p50, (int_least64_t)1260);
 	T_EXPECT_EQ(result.stream_establish_p90, (int_least64_t)2300);
@@ -6578,7 +6616,8 @@ struct establish_count_ctx {
 static int stream_establish_recorded_predicate(void *ptr)
 {
 	const struct establish_count_ctx *const restrict ctx = ptr;
-	struct server_stats *const st = server_stats(ctx->srv, true);
+	struct server_stats *const st =
+		server_stats(ctx->srv, TUNNEL_LATENCY_ALL);
 	if (st == NULL) {
 		return 0;
 	}
@@ -6588,7 +6627,7 @@ static int stream_establish_recorded_predicate(void *ptr)
 }
 
 /* Count the snapshot's tunnels that hold ring samples, and how many of those
- * carry derived percentiles.  With want_tunnel_latency the two must agree;
+ * carry derived percentiles.  With per-tunnel percentiles enabled the two must agree;
  * without it the second must be zero. */
 static void count_tunnel_percentiles(
 	const struct server_stats *restrict st, size_t *restrict sampled,
@@ -6632,7 +6671,8 @@ T_DECLARE_CASE(test_server_stream_establish_percentiles)
 		&fx, (double)STREAM_WAIT_TIMEOUT_MS / 1000.0,
 		stream_establish_recorded_predicate, &ctx);
 
-	struct server_stats *const st = server_stats(fx.srv_b, true);
+	struct server_stats *const st =
+		server_stats(fx.srv_b, TUNNEL_LATENCY_ALL);
 	size_t count = 0;
 	int_least64_t p50 = 0, p90 = 0, p99 = 0, pmax = 0;
 	/* Per-tunnel percentiles are derived only when asked for. */
@@ -6646,10 +6686,11 @@ T_DECLARE_CASE(test_server_stream_establish_percentiles)
 		count_tunnel_percentiles(st, &sampled, &derived);
 		free(st);
 	}
-	/* The same snapshot without want_tunnel_latency must leave them zero --
+	/* The same snapshot without per-tunnel percentiles must leave them zero --
 	 * every route but GET /metrics discards them, so none should pay the
 	 * per-tunnel sort. */
-	struct server_stats *const st_plain = server_stats(fx.srv_b, false);
+	struct server_stats *const st_plain =
+		server_stats(fx.srv_b, TUNNEL_LATENCY_NONE);
 	if (st_plain != NULL) {
 		size_t ignored = 0;
 		count_tunnel_percentiles(st_plain, &ignored, &unasked_derived);
@@ -6698,7 +6739,8 @@ T_DECLARE_CASE(test_server_stream_establish_percentiles_accepted_side)
 		&fx, (double)STREAM_WAIT_TIMEOUT_MS / 1000.0,
 		stream_establish_recorded_predicate, &ctx);
 
-	struct server_stats *const st = server_stats(fx.srv_a, true);
+	struct server_stats *const st =
+		server_stats(fx.srv_a, TUNNEL_LATENCY_ALL);
 	size_t count = 0;
 	size_t sampled = 0, derived = 0;
 	if (st != NULL) {
@@ -6754,7 +6796,8 @@ T_DECLARE_CASE(test_server_evlog_dedups_consecutive_reload_events)
 		fx.conf_a = fx.srv_a->conf; /* old conf freed by apply */
 	}
 
-	struct server_stats *const st = server_stats(fx.srv_a, true);
+	struct server_stats *const st =
+		server_stats(fx.srv_a, TUNNEL_LATENCY_ALL);
 	size_t len = 0;
 	size_t last_count = 0;
 	char last_msg[256] = { 0 };
@@ -6783,7 +6826,8 @@ T_DECLARE_CASE(test_server_evlog_dedups_consecutive_reload_events)
 static int srv_a_sessions_drained_predicate(void *ptr)
 {
 	const struct test_fixture *const restrict fx = ptr;
-	struct server_stats *const st = server_stats(fx->srv_a, true);
+	struct server_stats *const st =
+		server_stats(fx->srv_a, TUNNEL_LATENCY_ALL);
 	if (st == NULL) {
 		return 0;
 	}
@@ -6972,7 +7016,8 @@ T_DECLARE_CASE(test_server_apply_config_honors_cli_loglevel_override)
  * snapshot cannot be allocated. */
 static uint_least64_t server_num_reconnects(const struct server *restrict s)
 {
-	struct server_stats *const restrict stats = server_stats(s, true);
+	struct server_stats *const restrict stats =
+		server_stats(s, TUNNEL_LATENCY_ALL);
 	if (stats == NULL) {
 		return 0;
 	}
@@ -7653,7 +7698,8 @@ struct pool_used_wait_ctx {
 static int pool_both_tunnels_used_predicate(void *ptr)
 {
 	const struct pool_used_wait_ctx *const restrict ctx = ptr;
-	struct server_stats *const stats = server_stats(ctx->srv, true);
+	struct server_stats *const stats =
+		server_stats(ctx->srv, TUNNEL_LATENCY_ALL);
 	if (stats == NULL) {
 		return 0;
 	}
