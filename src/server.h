@@ -252,6 +252,8 @@ struct server {
 	 * cannot silently revert the operator's override. */
 	int loglevel_override;
 #if WITH_TLS
+	/* Borrowed launch directory when daemonizing, empty if unavailable. */
+	const char *credential_base;
 	/* TLS context for accepted mux connections (server role). */
 	struct tls_context *server_tlsctx;
 	/* Decoded tls.psk table; NULL in certificate mode.  Backs the TLS

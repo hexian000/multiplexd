@@ -86,13 +86,9 @@ struct config {
 	char *tls_sni;
 	/* Comma-separated list; NULL or empty string omits the ALPN extension. */
 	char *tls_alpn;
-	/* Staging: per-entry PEM strings (owned). conf_inline_pem resolves any
-	 * @path refs in place and builds tls_authcerts_bundle; the entries stay
-	 * populated afterwards (freed by conf_free). */
+	/* Owned trust anchors in configuration order, resolved in place. */
 	char **tls_authcerts;
 	size_t tls_authcerts_count;
-	/* Concatenated PEM bundle of trusted certificates (owned); NULL when none. */
-	char *tls_authcerts_bundle;
 	/* Opt in to the system PEM trust bundle, in addition to authcerts. */
 	bool tls_system_trust;
 	/* OpenSSL only: request kernel TLS (KTLS) offload so the kernel frames
@@ -109,7 +105,8 @@ struct config {
 	size_t tls_psk_cap;
 #endif /* WITH_TLS */
 
-	/* Mux session parameters; window fields in frame units. */
+	/* Mux session parameters; window fields use fixed MUX_WINDOW_UNIT
+	 * (16384-byte) credit units. */
 	struct mux_session_config mux;
 	/* TCP socket options for the mux transport socket. */
 	struct conf_socket_opts mux_tcp;
@@ -155,15 +152,15 @@ char *conf_dump(
 	const char *restrict indent);
 
 #if WITH_TLS
-/* Replace "@path" PEM references with in-memory PEM strings, in place, and
- * build tls_authcerts_bundle.  A tls.psk key loaded from a file is trimmed and
- * validated here, since conf_parse() could only see the reference.  false on
- * allocation or file-loading failure, or on a malformed loaded key. */
-bool conf_inline_pem(struct config *conf);
+/* Resolve credential references in place. Relative paths use base, or the
+ * current working directory when base is NULL. An empty base rejects relative
+ * references when the launch directory could not be saved. Trim and validate
+ * file-backed PSKs here since conf_parse() saw only the reference. Return false
+ * on error. */
+bool conf_inline_pem(struct config *conf, const char *base);
 
-/* Zero every plaintext TLS credential conf holds, in place: the certificate,
- * private key, each trust anchor and their bundle, and each tls.psk key, which
- * are left as empty strings.  conf_free() calls it, so a config is never
+/* Zero the certificate, private key, trust anchors and PSK keys in place,
+ * leaving empty strings. conf_free() calls it, so a config is never
  * released with its keys intact; call it directly to erase the credentials of
  * a config that stays alive once the TLS contexts hold their own copies. */
 void conf_erase_credentials(const struct config *conf);

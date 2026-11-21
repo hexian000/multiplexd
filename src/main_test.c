@@ -7,6 +7,7 @@
 #include "conf.h"
 #include "server.h"
 
+#include "os/clock.h"
 #include "utils/slog.h"
 #include "utils/testing.h"
 
@@ -15,6 +16,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -22,7 +25,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -54,11 +56,18 @@ probe_dump_fwrite(const void *ptr, size_t size, size_t count, FILE *stream);
  * implementation linked. The reload probe changes cwd where daemonize would,
  * replaces a symlink after startup, and invokes the real SIGHUP watcher. */
 static bool start_reload_probe(struct server *server);
+static void probe_daemonize(const char *identity, bool nochdir, bool noclose);
+static char *probe_getcwd(char *buf, size_t size);
+#define getcwd probe_getcwd
+#define daemonize(identity, nochdir, noclose)                                  \
+	probe_daemonize(identity, nochdir, noclose)
 #define server_start start_reload_probe
 #define main mux_daemon_main
 #include "main.c"
 #undef main
 #undef server_start
+#undef daemonize
+#undef getcwd
 #if WITH_TLS
 #undef conf_dump
 #undef free
@@ -114,6 +123,7 @@ struct reload_probe {
 	ev_timer stop;
 	bool started;
 	bool cwd_changed;
+	bool cwd_unlinked;
 	bool replaced;
 	bool path_preserved;
 	size_t max_sessions;
@@ -127,13 +137,28 @@ static void stop_reload_probe(struct ev_loop *loop, ev_timer *w, int revents)
 	ev_break(loop, EVBREAK_ALL);
 }
 
+static char *probe_getcwd(char *buf, size_t size)
+{
+	if (reload_probe.cwd_unlinked) {
+		errno = ENOENT;
+		return NULL;
+	}
+	return getcwd(buf, size);
+}
+
+static void probe_daemonize(const char *identity, bool nochdir, bool noclose)
+{
+	(void)identity;
+	(void)noclose;
+	reload_probe.cwd_changed = !nochdir && chdir(reload_probe.other) == 0;
+}
+
 static bool start_reload_probe(struct server *server)
 {
 	if (reload_probe.active == NULL) {
 		return server_start(server);
 	}
 	reload_probe.loop = server->loop;
-	reload_probe.cwd_changed = chdir(reload_probe.other) == 0;
 	reload_probe.started = server_start(server);
 	if (!reload_probe.started) {
 		return false;
@@ -161,6 +186,37 @@ static void reset_args(void)
 	args.loglevel = -1;
 }
 
+/* The child holds the pipe writer through exit. A hangup wakes the
+ * parent immediately, even if the child exits before poll() starts. */
+static bool reap_parser(pid_t pid, int exit_fd, int timeout_ms, int *status)
+{
+	struct pollfd pfd = { .fd = exit_fd };
+	const int_fast64_t start = clock_monotonic_ns();
+	int_fast64_t remaining = timeout_ms;
+	int ready;
+	do {
+		ready = poll(&pfd, 1, (int)remaining);
+		if (ready >= 0 || errno != EINTR) {
+			break;
+		}
+		const int_fast64_t now = clock_monotonic_ns();
+		if (start < 0 || now < start) {
+			break;
+		}
+		remaining = timeout_ms - (now - start) / INT64_C(1000000);
+	} while (remaining > 0);
+	const bool exited = ready == 1 && (pfd.revents & POLLHUP) != 0;
+	if (!exited) {
+		T_CHECK(kill(pid, SIGKILL) == 0 || errno == ESRCH);
+	}
+	pid_t waited;
+	do {
+		waited = waitpid(pid, status, 0);
+	} while (waited < 0 && errno == EINTR);
+	(void)close(exit_fd);
+	return waited == pid && exited;
+}
+
 /* parse_args() rejects a command line by exit()ing, so run it in a child and
  * expect that child to exit with EXIT_FAILURE; a parse_args() that returns
  * instead makes the child exit 0. Flushing first keeps buffered output from
@@ -169,16 +225,39 @@ T_DECLARE_SUBCASE(expect_parse_args_rejects, const int argc, char *const *argv)
 {
 	(void)fflush(stdout);
 	(void)fflush(stderr);
+	int done[2];
+	T_CHECK(pipe(done) == 0);
 	const pid_t pid = fork();
 	T_CHECK(pid >= 0);
 	if (pid == 0) {
+		(void)close(done[0]);
 		parse_args(argc, argv);
 		_exit(EXIT_SUCCESS);
 	}
+	(void)close(done[1]);
 	int status;
-	T_CHECK(waitpid(pid, &status, 0) == pid);
+	T_EXPECT(reap_parser(pid, done[0], T_TIMEOUT_SECONDS * 1000, &status));
 	T_EXPECT(WIFEXITED(status));
 	T_EXPECT_EQ(WEXITSTATUS(status), EXIT_FAILURE);
+}
+
+T_DECLARE_CASE(test_stalled_parser_child_is_reaped)
+{
+	int done[2];
+	T_CHECK(pipe(done) == 0);
+	const pid_t pid = fork();
+	T_CHECK(pid >= 0);
+	if (pid == 0) {
+		(void)raise(SIGSTOP);
+		_exit(EXIT_SUCCESS);
+	}
+	(void)close(done[1]);
+	int status = 0;
+	const bool exited = reap_parser(pid, done[0], 0, &status);
+	T_EXPECT(!exited);
+	T_EXPECT(WIFSIGNALED(status));
+	T_EXPECT_EQ(WTERMSIG(status), SIGKILL);
+	T_EXPECT(waitpid(pid, &status, WNOHANG) == -1 && errno == ECHILD);
 }
 
 /* regression - one CLI-parsing decision per case (an error branch exit()s, so
@@ -651,7 +730,7 @@ static void cleanup_reload_fixture(void *data)
 		return;
 	}
 	const char *const files[] = {
-		"active",  "replacement",    "v1.json",
+		"active",  "replacement",    "v1.json",	       "psk",
 		"v2.json", "v1/config.json", "v2/config.json",
 	};
 	char path[PATH_MAX];
@@ -668,23 +747,58 @@ static void cleanup_reload_fixture(void *data)
 	free(fx);
 }
 
-static bool write_reload_config(const char *path, const size_t max_sessions)
-{
-	FILE *const file = fopen(path, "w");
-	if (file == NULL) {
-		return false;
-	}
-	const bool written =
-		fprintf(file,
-			"{\"mux_listen\":\"127.0.0.1:0\",\"log\":\"discard\","
-			"\"max_sessions\":%zu}",
-			max_sessions) > 0;
-	return fclose(file) == 0 && written;
-}
+enum reload_path {
+	RELOAD_RELATIVE_SYMLINK,
+	RELOAD_PARENT_SYMLINK,
+	RELOAD_ABSOLUTE_SYMLINK,
+	RELOAD_UNLINKED_CWD,
+};
 
 T_DECLARE_SUBCASE(
-	check_config_symlink_reload, const bool absolute, const bool parent)
+	write_reload_configs, const char *dir, const enum reload_path location)
 {
+	char path[PATH_MAX];
+#if WITH_TLS
+	const char *tls;
+	if (location == RELOAD_UNLINKED_CWD) {
+		tls = "\"tls\":{\"psk\":{\"peer\":\"" DUMP_KEY_MARKER "\"}},";
+	} else {
+		tls = "\"tls\":{\"psk\":{\"peer\":\"@psk\"}},";
+		(void)snprintf(path, sizeof(path), "%s/psk", dir);
+		FILE *const key = fopen(path, "w");
+		T_EXPECT(key != NULL);
+		const bool written = fputs(DUMP_KEY_MARKER, key) >= 0;
+		T_EXPECT(fclose(key) == 0 && written);
+	}
+#else
+	const char *const tls = "";
+#endif /* WITH_TLS */
+	const bool parent = location == RELOAD_PARENT_SYMLINK;
+	for (unsigned int version = 1; version <= 2; version++) {
+		if (parent) {
+			(void)snprintf(
+				path, sizeof(path), "%s/v%u", dir, version);
+			T_EXPECT(mkdir(path, 0700) == 0);
+		}
+		(void)snprintf(
+			path, sizeof(path), "%s/v%u%s", dir, version,
+			parent ? "/config.json" : ".json");
+		FILE *const file = fopen(path, "w");
+		T_EXPECT(file != NULL);
+		const bool written =
+			fprintf(file,
+				"{\"mux_listen\":\"127.0.0.1:0\",\"log\":\"discard\","
+				"%s\"max_sessions\":%u}",
+				tls, version == 1 ? 7u : 11u) > 0;
+		T_EXPECT(fclose(file) == 0 && written);
+	}
+}
+
+T_DECLARE_SUBCASE(check_config_symlink_reload, const enum reload_path location)
+{
+	const bool unlinked = location == RELOAD_UNLINKED_CWD;
+	const bool absolute = unlinked || location == RELOAD_ABSOLUTE_SYMLINK;
+	const bool parent = location == RELOAD_PARENT_SYMLINK;
 	struct reload_fixture *const fx = calloc(1, sizeof(*fx));
 	T_CHECK(fx != NULL);
 	fx->cwd_fd = -1;
@@ -704,18 +818,7 @@ T_DECLARE_SUBCASE(
 		replacement, sizeof(replacement), "%s/replacement", fx->dir);
 	(void)snprintf(other, sizeof(other), "%s/other", fx->dir);
 	T_CHECK(mkdir(other, 0700) == 0);
-	for (unsigned int version = 1; version <= 2; version++) {
-		char path[PATH_MAX];
-		if (parent) {
-			(void)snprintf(
-				path, sizeof(path), "%s/v%u", fx->dir, version);
-			T_CHECK(mkdir(path, 0700) == 0);
-		}
-		(void)snprintf(
-			path, sizeof(path), "%s/v%u%s", fx->dir, version,
-			parent ? "/config.json" : ".json");
-		T_CHECK(write_reload_config(path, version == 1 ? 7 : 11));
-	}
+	T_CALL_SUBCASE(write_reload_configs, fx->dir, location);
 	T_CHECK(symlink(parent ? "v1" : "v1.json", active) == 0);
 	T_CHECK(symlink(parent ? "v2" : "v2.json", replacement) == 0);
 	T_CHECK(chdir(fx->dir) == 0);
@@ -731,17 +834,18 @@ T_DECLARE_SUBCASE(
 		.active = active,
 		.replacement = replacement,
 		.other = other,
+		.cwd_unlinked = unlinked,
 		.expected_path = expected_path,
 	};
 	reset_args();
 	char relative_file[] = "active";
 	char relative_parent[] = "active/config.json";
-	char *argv[] = { "multiplexd", "-c",
+	char *argv[] = { "multiplexd", "-d", "-c",
 			 absolute ? expected_path :
 			 parent	  ? relative_parent :
 				    relative_file,
 			 NULL };
-	const int result = mux_daemon_main(3, argv);
+	const int result = mux_daemon_main(4, argv);
 	T_EXPECT_EQ(result, EXIT_SUCCESS);
 	T_EXPECT(reload_probe.started);
 	T_EXPECT(reload_probe.cwd_changed);
@@ -752,23 +856,30 @@ T_DECLARE_SUBCASE(
 
 T_DECLARE_CASE(test_config_reload_replaced_relative_symlink)
 {
-	T_CALL_SUBCASE(check_config_symlink_reload, false, false);
+	T_CALL_SUBCASE(check_config_symlink_reload, RELOAD_RELATIVE_SYMLINK);
 }
 
 T_DECLARE_CASE(test_config_reload_replaced_absolute_symlink)
 {
-	T_CALL_SUBCASE(check_config_symlink_reload, true, false);
+	T_CALL_SUBCASE(check_config_symlink_reload, RELOAD_ABSOLUTE_SYMLINK);
 }
 
 T_DECLARE_CASE(test_config_reload_replaced_parent_symlink)
 {
-	T_CALL_SUBCASE(check_config_symlink_reload, false, true);
+	T_CALL_SUBCASE(check_config_symlink_reload, RELOAD_PARENT_SYMLINK);
+}
+
+T_DECLARE_CASE(test_config_reload_from_unlinked_cwd)
+{
+	T_CALL_SUBCASE(check_config_symlink_reload, RELOAD_UNLINKED_CWD);
 }
 
 static const struct testing_suite suite[] = {
+	T_CASE(test_config_reload_from_unlinked_cwd),
 	T_CASE(test_config_reload_replaced_relative_symlink),
 	T_CASE(test_config_reload_replaced_absolute_symlink),
 	T_CASE(test_config_reload_replaced_parent_symlink),
+	T_CASE(test_stalled_parser_child_is_reaped),
 	T_CASE(test_parse_args_config_short_and_long),
 	T_CASE(test_parse_args_loglevel_parses_number),
 	T_CASE(test_parse_args_loglevel_accepts_documented_bounds),

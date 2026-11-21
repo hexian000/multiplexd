@@ -27,7 +27,7 @@
 
 #ifdef CONF_TEST_WRAP_ALLOC
 /* conf.c is linked separately, so intercept only this executable's allocation
- * calls. Arm around conf_dump alone; parsing and test-framework allocations
+ * calls. Arm around the operation under test; other allocations
  * must not consume a failure or distort the cleanup counts. */
 static struct {
 	bool armed;
@@ -1421,7 +1421,7 @@ T_DECLARE_CASE(test_conf_parsefile_partial_window_config_accepted)
 {
 	/* stream_window set (manual), session_window absent (auto); each axis
 	 * is independent so the mixed configuration is accepted as-is.
-	 * 32768/16384=2 frames, clamped to the minimum of 4. */
+	 * 32768 bytes gives two credit units, clamped to the minimum of four. */
 	const char *json =
 		"{\"mux_connect\":\"127.0.0.1:9000\",\"mux\":{\"stream_window\":32768}}";
 	struct config *const conf = parse_tmpconf(json);
@@ -1448,7 +1448,6 @@ T_DECLARE_CASE(test_conf_erase_credentials_all_buffers)
 	conf->tls_psk_cap = 3;
 	conf->tls_authcerts[0] = strdup("trust-anchor-a");
 	conf->tls_authcerts[2] = strdup("trust-anchor-b-with-a-tail");
-	conf->tls_authcerts_bundle = strdup("trust-anchor-a\ntrust-anchor-b\n");
 	conf->tls_psk[0].id = strdup("first-peer");
 	conf->tls_psk[0].id_len = 10;
 	conf->tls_psk[0].hex = strdup("0123456789abcdef");
@@ -1458,13 +1457,9 @@ T_DECLARE_CASE(test_conf_erase_credentials_all_buffers)
 	T_CHECK(conf->tls_psk[0].id != NULL && conf->tls_psk[2].id != NULL);
 
 	const char *const buffers[] = {
-		conf->tls_cert,
-		conf->tls_key,
-		conf->tls_authcerts[0],
-		conf->tls_authcerts[2],
-		conf->tls_authcerts_bundle,
-		conf->tls_psk[0].hex,
-		conf->tls_psk[2].hex,
+		conf->tls_cert,		conf->tls_key,
+		conf->tls_authcerts[0], conf->tls_authcerts[2],
+		conf->tls_psk[0].hex,	conf->tls_psk[2].hex,
 	};
 	size_t lengths[ARRAY_SIZE(buffers)];
 	for (size_t i = 0; i < ARRAY_SIZE(buffers); i++) {
@@ -1499,7 +1494,6 @@ T_DECLARE_CASE(test_conf_erase_credentials_absent_fields)
 	T_EXPECT(conf->tls_cert == NULL);
 	T_EXPECT(conf->tls_key == NULL);
 	T_EXPECT(conf->tls_authcerts == NULL);
-	T_EXPECT(conf->tls_authcerts_bundle == NULL);
 	T_EXPECT(conf->tls_psk == NULL);
 	release_cleanup(_t_, cleanup_conf, conf);
 }
@@ -1726,7 +1720,7 @@ T_DECLARE_CASE(test_conf_inline_pem_replaces_at_path)
 	T_CHECK(conf->tls_cert != NULL);
 	T_CHECK(conf->tls_key != NULL);
 
-	T_EXPECT(conf_inline_pem(conf));
+	T_EXPECT(conf_inline_pem(conf, NULL));
 	T_EXPECT_STREQ(conf->tls_cert, "CERTCONTENT");
 	T_EXPECT_STREQ(conf->tls_key, "KEYCONTENT");
 
@@ -1735,11 +1729,51 @@ T_DECLARE_CASE(test_conf_inline_pem_replaces_at_path)
 	release_cleanup(_t_, cleanup_conf, conf);
 }
 
-/* conf_inline_pem must build the trusted-cert bundle by concatenating every
- * authcert (a mix of inline and @path entries) with a '\n' separator and exact
- * sizing -- exercising bundle_append's per-cert len+1 accounting, which the
- * @path replacement tests never touch. */
-T_DECLARE_CASE(test_conf_inline_pem_concatenates_authcerts_bundle)
+T_DECLARE_CASE(test_conf_inline_pem_rejects_nested_file_references)
+{
+	char path[] = CONF_TEST_TMPDIR "/conf_nested_XXXXXX";
+	T_CHECK(write_tmpfile(path, "@another.pem") == 0);
+	retain_path(_t_, path);
+	char reference[sizeof(path) + 1];
+	(void)snprintf(reference, sizeof(reference), "@%s", path);
+
+	struct config *const conf = conf_new_default();
+	retain_cleanup(_t_, cleanup_conf, conf);
+	T_CHECK(conf != NULL);
+	char **const fields[] = { &conf->tls_cert, &conf->tls_key };
+	for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+		*fields[i] = strdup(reference);
+		T_CHECK(*fields[i] != NULL);
+		T_EXPECT(!conf_inline_pem(conf, NULL));
+		T_EXPECT_STREQ(*fields[i], reference);
+		free(*fields[i]);
+		*fields[i] = NULL;
+	}
+	release_cleanup(_t_, cleanup_conf, conf);
+	release_path(_t_, path);
+}
+
+T_DECLARE_CASE(test_conf_inline_pem_rejects_relative_path_without_base)
+{
+	char path[] = CONF_TEST_TMPDIR "/conf_inline_relative_XXXXXX";
+	T_CHECK(write_tmpfile(path, "CERTCONTENT") == 0);
+	retain_path(_t_, path);
+	struct config *const conf = conf_new_default();
+	retain_cleanup(_t_, cleanup_conf, conf);
+	T_CHECK(conf != NULL);
+
+	/* This relative reference would name the real file if prefixed by "/". */
+	T_CHECK(path[0] == '/');
+	conf->tls_cert = strdup(path);
+	T_CHECK(conf->tls_cert != NULL);
+	conf->tls_cert[0] = '@';
+	T_EXPECT(!conf_inline_pem(conf, ""));
+
+	release_path(_t_, path);
+	release_cleanup(_t_, cleanup_conf, conf);
+}
+
+T_DECLARE_CASE(test_conf_inline_pem_preserves_authcert_entries)
 {
 	char ca_tmpl[] = CONF_TEST_TMPDIR "/conf_inline_ca_XXXXXX";
 	T_CHECK(write_tmpfile(ca_tmpl, "CA_FROM_FILE") == 0);
@@ -1761,12 +1795,21 @@ T_DECLARE_CASE(test_conf_inline_pem_concatenates_authcerts_bundle)
 		conf->tls_authcerts[1] != NULL &&
 		conf->tls_authcerts[2] != NULL);
 
-	T_EXPECT(conf_inline_pem(conf));
-	/* @path entry is inlined, then all three are joined with '\n' and
-	 * NUL-terminated. */
-	T_EXPECT_STREQ(
-		conf->tls_authcerts_bundle,
-		"INLINE_CA_A\nCA_FROM_FILE\nINLINE_CA_B\n");
+#ifdef CONF_TEST_WRAP_ALLOC
+	dump_alloc.calls = 0;
+	dump_alloc.fail_at = 0;
+	dump_alloc.armed = true;
+#endif
+	const bool loaded = conf_inline_pem(conf, NULL);
+#ifdef CONF_TEST_WRAP_ALLOC
+	dump_alloc.armed = false;
+	/* Only the file-backed entry needs a read buffer. */
+	T_EXPECT_EQ(dump_alloc.calls, (size_t)1);
+#endif
+	T_EXPECT(loaded);
+	T_EXPECT_STREQ(conf->tls_authcerts[0], "INLINE_CA_A");
+	T_EXPECT_STREQ(conf->tls_authcerts[1], "CA_FROM_FILE");
+	T_EXPECT_STREQ(conf->tls_authcerts[2], "INLINE_CA_B");
 
 	release_path(_t_, ca_tmpl);
 	release_cleanup(_t_, cleanup_conf, conf);
@@ -1817,7 +1860,7 @@ T_DECLARE_CASE(test_conf_inline_pem_rejects_embedded_nuls)
 			}
 			*slot = strdup(reference);
 			T_CHECK(*slot != NULL);
-			const bool accepted = conf_inline_pem(conf);
+			const bool accepted = conf_inline_pem(conf, NULL);
 			const bool retained_reference =
 				strcmp(*slot, reference) == 0;
 			release_cleanup(_t_, cleanup_conf, conf);
@@ -1842,7 +1885,7 @@ T_DECLARE_CASE(test_conf_inline_pem_fails_for_missing_file)
 	T_CHECK(conf->tls_cert != NULL);
 	T_CHECK(conf->tls_key != NULL);
 
-	T_EXPECT(!conf_inline_pem(conf));
+	T_EXPECT(!conf_inline_pem(conf, NULL));
 	release_cleanup(_t_, cleanup_conf, conf);
 }
 
@@ -2036,7 +2079,7 @@ T_DECLARE_CASE(test_conf_psk_accepts_key_length_bounds)
 		retain_cleanup(_t_, cleanup_conf, conf);
 		T_CHECK(conf != NULL);
 		T_EXPECT_STREQ(conf->tls_psk[0].hex, hex);
-		T_EXPECT(conf_inline_pem(conf));
+		T_EXPECT(conf_inline_pem(conf, NULL));
 		release_cleanup(_t_, cleanup_conf, conf);
 	}
 }
@@ -2058,7 +2101,7 @@ T_DECLARE_CASE(test_conf_psk_trim_erases_vacated_tail)
 	retain_cleanup(_t_, cleanup_conf, conf);
 	T_CHECK(conf != NULL);
 	/* Resolving references must leave an inline key as parse left it. */
-	T_EXPECT(conf_inline_pem(conf));
+	T_EXPECT(conf_inline_pem(conf, NULL));
 	const char *const got = conf->tls_psk[0].hex;
 	T_EXPECT_STREQ(got, hex);
 	/* The value was stored as a strndup of the JSON string ("   <hex>\n"), so
@@ -2091,7 +2134,7 @@ T_DECLARE_CASE(test_conf_psk_at_path_trims_trailing_newline)
 	T_CHECK(conf != NULL);
 	/* Still the reference: conf_parse cannot see the key yet. */
 	T_EXPECT_STREQ(conf->tls_psk[0].hex, ref);
-	const bool ok = conf_inline_pem(conf);
+	const bool ok = conf_inline_pem(conf, NULL);
 	release_path(_t_, key_tmpl);
 	T_EXPECT(ok);
 	T_EXPECT_STREQ(conf->tls_psk[0].hex, hex);
@@ -2120,7 +2163,7 @@ T_DECLARE_CASE(test_conf_psk_preserves_uppercase_hex)
 	T_CALL_SUBCASE(psk_conf_json, json, sizeof(json), "peer", reference);
 	conf = parse_tmpconf(json);
 	T_CHECK(conf != NULL);
-	const bool accepted = conf_inline_pem(conf);
+	const bool accepted = conf_inline_pem(conf, NULL);
 	const bool preserved = strcmp(conf->tls_psk[0].hex, hex) == 0;
 	release_cleanup(_t_, cleanup_conf, conf);
 	release_path(_t_, tmpl);
@@ -2141,7 +2184,7 @@ T_DECLARE_CASE(test_conf_psk_at_path_rejects_bad_key)
 	struct config *const conf = parse_tmpconf(json);
 	retain_cleanup(_t_, cleanup_conf, conf);
 	T_CHECK(conf != NULL);
-	const bool ok = conf_inline_pem(conf);
+	const bool ok = conf_inline_pem(conf, NULL);
 	release_path(_t_, key_tmpl);
 	T_EXPECT(!ok);
 	release_cleanup(_t_, cleanup_conf, conf);
@@ -2357,14 +2400,13 @@ T_DECLARE_CASE(test_conf_parsefile_rejects_inverted_mem_pressure)
 
 T_DECLARE_CASE(test_conf_parsefile_session_window_positive)
 {
-	/* Setting only session_window (auto stream_window) is now valid:
-	 * each axis is independent.  65536/16384=4 frames. */
+	/* 65536 bytes gives four 16384-byte credit units. The omitted stream
+	 * window remains automatic. */
 	const char *json =
 		"{\"mux_connect\":\"127.0.0.1:9000\",\"mux\":{\"session_window\":65536}}";
 	struct config *const conf = parse_tmpconf(json);
 	retain_cleanup(_t_, cleanup_conf, conf);
 	T_CHECK(conf != NULL);
-	/* session_window stored as frames; stream_window not set (auto). */
 	T_EXPECT_EQ(conf->mux.session_window, 4);
 	T_EXPECT_EQ(conf->mux.stream_window, 0);
 	release_cleanup(_t_, cleanup_conf, conf);
@@ -2372,8 +2414,8 @@ T_DECLARE_CASE(test_conf_parsefile_session_window_positive)
 
 T_DECLARE_CASE(test_conf_parsefile_both_windows_positive)
 {
-	/* Both windows positive: stored as frame counts (/ MUX_WINDOW_UNIT),
-	 * clamped to [4, max]. 32768/16384=2 → 4; 131072/16384=8 in range. */
+	/* The stream window is clamped from two credit units to the minimum of
+	 * four. The session window is eight credit units. */
 	const char *json =
 		"{\"mux_connect\":\"127.0.0.1:9000\",\"mux\":{\"stream_window\":32768,\"session_window\":131072}}";
 	struct config *const conf = parse_tmpconf(json);
@@ -2476,25 +2518,38 @@ static void restore_stdin(void *data)
 	clearerr(stdin);
 }
 
-T_DECLARE_CASE(test_conf_parsefile_stdin_success)
+T_DECLARE_CASE(test_conf_parsefile_stdin_read_error_and_eof)
 {
 	const int saved_stdin = save_stdin();
 	T_CLEANUP(restore_stdin, (void *)(intptr_t)saved_stdin);
-	/* conf_parsefile("-") must read and parse config from stdin. */
 	int pipefd[2];
 	T_CHECK(pipe(pipefd) == 0);
 	const char *json = "{\"mux_connect\":\"127.0.0.1:9000\"}";
 	const size_t len = strlen(json);
-	T_CHECK(write(pipefd[1], json, len) == (ssize_t)len);
-	(void)close(pipefd[1]);
+	T_CHECK(fcntl(pipefd[0], F_SETFL, O_NONBLOCK) == 0);
 	T_CHECK(dup2(pipefd[0], STDIN_FILENO) == STDIN_FILENO);
 	if (pipefd[0] != STDIN_FILENO) {
 		(void)close(pipefd[0]);
 	}
+	/* Keeping the writer open makes the read after the JSON fail with
+	 * EAGAIN. Closing it after the same bytes gives a normal EOF. */
+	T_CHECK(write(pipefd[1], json, len) == (ssize_t)len);
+	clearerr(stdin);
+	struct config *const partial = conf_parsefile("-");
+	const bool rejected = partial == NULL;
+	const bool read_error = ferror(stdin) && !feof(stdin);
+	conf_free(partial);
+
+	T_CHECK(write(pipefd[1], json, len) == (ssize_t)len);
+	(void)close(pipefd[1]);
 	clearerr(stdin);
 	struct config *const conf = conf_parsefile("-");
 	retain_cleanup(_t_, cleanup_conf, conf);
+	const bool reached_eof = feof(stdin) && !ferror(stdin);
 	release_cleanup(_t_, restore_stdin, (void *)(intptr_t)saved_stdin);
+	T_EXPECT(rejected);
+	T_EXPECT(read_error);
+	T_EXPECT(reached_eof);
 	T_CHECK(conf != NULL);
 	T_EXPECT_STREQ(conf->mux_connect, "127.0.0.1:9000");
 	release_cleanup(_t_, cleanup_conf, conf);
@@ -2543,7 +2598,7 @@ T_DECLARE_CASE(test_conf_stdin_fixtures_with_closed_descriptor_zero)
 	const int saved = save_stdin();
 	T_CLEANUP(restore_stdin, (void *)(intptr_t)saved);
 	(void)close(STDIN_FILENO);
-	testcase_test_conf_parsefile_stdin_success_(_t_);
+	testcase_test_conf_parsefile_stdin_read_error_and_eof_(_t_);
 	T_EXPECT(fcntl(STDIN_FILENO, F_GETFD) == -1 && errno == EBADF);
 	testcase_test_conf_parsefile_stdin_rejects_oversized_(_t_);
 	T_EXPECT(fcntl(STDIN_FILENO, F_GETFD) == -1 && errno == EBADF);
@@ -3079,7 +3134,9 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_conf_load_tls_kernel_offload_off_without_socket_offload),
 	T_CASE(test_conf_load_tls_kernel_offload_explicit_override),
 	T_CASE(test_conf_inline_pem_replaces_at_path),
-	T_CASE(test_conf_inline_pem_concatenates_authcerts_bundle),
+	T_CASE(test_conf_inline_pem_rejects_nested_file_references),
+	T_CASE(test_conf_inline_pem_rejects_relative_path_without_base),
+	T_CASE(test_conf_inline_pem_preserves_authcert_entries),
 	T_CASE(test_conf_inline_pem_rejects_embedded_nuls),
 	T_CASE(test_conf_inline_pem_fails_for_missing_file),
 	T_CASE(test_conf_identity_verify_with_tls_roundtrip),
@@ -3133,7 +3190,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_conf_dump_identity_listen_exact_grow_boundary),
 	T_CASE(test_conf_parsefile_accepts_maxsize),
 	T_CASE(test_conf_parsefile_rejects_oversized_file),
-	T_CASE(test_conf_parsefile_stdin_success),
+	T_CASE(test_conf_parsefile_stdin_read_error_and_eof),
 	T_CASE(test_conf_parsefile_stdin_rejects_oversized),
 	T_CASE(test_conf_parse_honors_len_without_nul),
 	T_CASE(test_conf_parse_rejects_oversized_buffer),

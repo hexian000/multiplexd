@@ -1297,14 +1297,11 @@ static bool server_make_tls_contexts(
 	if (!is_psk && (conf->tls_cert == NULL || conf->tls_key == NULL)) {
 		return true;
 	}
-	char *authcerts_arr[1] = { conf->tls_authcerts_bundle };
-	const size_t authcerts_count =
-		conf->tls_authcerts_bundle != NULL ? 1 : 0;
 	const struct tls_config tls_conf = {
 		.cert = conf->tls_cert,
 		.key = conf->tls_key,
-		.authcerts = authcerts_arr,
-		.authcerts_count = authcerts_count,
+		.authcerts = conf->tls_authcerts,
+		.authcerts_count = conf->tls_authcerts_count,
 		.system_trust = conf->tls_system_trust,
 		/* Only one client-side PSK is possible, so a dialing node offers
 		 * the first configured entry; conf_check_psk warns when there is
@@ -2357,9 +2354,8 @@ bool server_apply_config(struct server *s, struct config *new_conf)
 		return false;
 	}
 #if WITH_TLS
-	/* Resolve @path certificate references and (re)build the authcerts trust
-	 * bundle, as startup does in main(). */
-	if (!conf_inline_pem(new_conf)) {
+	/* Resolve relative references against the same directory as startup. */
+	if (!conf_inline_pem(new_conf, s->credential_base)) {
 		LOGE("failed to load PEM references during reload");
 		conf_free(new_conf);
 		return false;

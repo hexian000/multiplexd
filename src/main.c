@@ -565,7 +565,7 @@ int main(int argc, char **argv)
 	}
 
 #if WITH_TLS
-	if (!conf_inline_pem(conf)) {
+	if (!conf_inline_pem(conf, NULL)) {
 		LOGF("failed to load PEM references");
 		conf_free(conf);
 		return EXIT_FAILURE;
@@ -675,6 +675,16 @@ int main(int argc, char **argv)
 	/* Daemonize before threads start (held mutexes would deadlock the child).
 	 * Drop privileges after server_start so root can bind privileged ports. */
 	if (args.daemonize) {
+#if WITH_TLS
+		static char credential_base[PATH_MAX];
+		if (getcwd(credential_base, sizeof(credential_base)) == NULL) {
+			const int err = errno;
+			credential_base[0] = '\0';
+			LOGW_F("relative credential paths unavailable on reload: getcwd: (%d) %s",
+			       err, strerror(err));
+		}
+		server->credential_base = credential_base;
+#endif /* WITH_TLS */
 		daemonize(NULL, false, false);
 		slog_setoutput(SLOG_OUTPUT_SYSLOG, PROJECT_NAME, NULL);
 	}

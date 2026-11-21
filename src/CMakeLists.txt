@@ -15,11 +15,6 @@ target_link_libraries(multiplexd PRIVATE csnippets)
 
 if(FORCE_POSIX)
     target_compile_definitions(multiplexd PRIVATE _POSIX_C_SOURCE=200809L)
-    # for realpath(): glibc declares it only at the XSI level, which a bare
-    # _POSIX_C_SOURCE=200809L does not select; main_test.c compiles main.c in
-    set_source_files_properties(main.c main_test.c
-        PROPERTIES COMPILE_DEFINITIONS _XOPEN_SOURCE=700
-    )
 else()
     target_compile_definitions(multiplexd PRIVATE _GNU_SOURCE)
 endif()

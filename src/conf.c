@@ -553,10 +553,10 @@ conf_load_mux(struct config *restrict cfg, const struct json_conf *restrict obj)
 		if (session_window_bytes == 0) {
 			cfg->mux.session_window = 0;
 		} else {
-			const uintmax_t session_window_frames =
+			const uintmax_t session_window_units =
 				session_window_bytes / MUX_WINDOW_UNIT;
-			cfg->mux.session_window = (int)CLAMP(
-				session_window_frames, 4, UINT16_MAX);
+			cfg->mux.session_window =
+				(int)CLAMP(session_window_units, 4, UINT16_MAX);
 		}
 	}
 	{
@@ -564,10 +564,10 @@ conf_load_mux(struct config *restrict cfg, const struct json_conf *restrict obj)
 		if (stream_window_bytes == 0) {
 			cfg->mux.stream_window = 0;
 		} else {
-			const uintmax_t stream_window_frames =
+			const uintmax_t stream_window_units =
 				stream_window_bytes / MUX_WINDOW_UNIT;
 			cfg->mux.stream_window =
-				(int)CLAMP(stream_window_frames, 4, UINT16_MAX);
+				(int)CLAMP(stream_window_units, 4, UINT16_MAX);
 		}
 	}
 	{
@@ -1032,23 +1032,14 @@ static char *read_stream(
 		LOGOOM();
 		return NULL;
 	}
-	size_t n = 0;
-	size_t rem = CONF_MAXSIZE + 1;
-	while (rem > 0) {
-		const size_t rd = fread(buf + n, 1, rem, fp);
-		n += rd;
-		if (rd < rem) {
-			/* Short read: EOF unless the error indicator is set. */
-			if (ferror(fp)) {
-				const int err = errno;
-				LOGE_F("failed to read %s: %s: (%d) %s", desc,
-				       path, err, strerror(err));
-				conf_free_sensitive(buf, n);
-				return NULL;
-			}
-			break;
-		}
-		rem -= rd;
+	const size_t n = fread(buf, 1, CONF_MAXSIZE + 1, fp);
+	/* Short read: EOF unless the error indicator is set. */
+	if (n < CONF_MAXSIZE + 1 && ferror(fp)) {
+		const int err = errno;
+		LOGE_F("failed to read %s: %s: (%d) %s", desc, path, err,
+		       strerror(err));
+		conf_free_sensitive(buf, n);
+		return NULL;
 	}
 	if (n > CONF_MAXSIZE) {
 		LOGE_F("%s exceeds maximum size of %d bytes: %s", desc,
@@ -1515,13 +1506,33 @@ char *conf_dump(
 }
 
 #if WITH_TLS
-static bool inline_field(char **restrict sp, const char *restrict name)
+static bool inline_field(
+	char **restrict sp, const char *restrict name,
+	const char *restrict base)
 {
 	if (*sp == NULL || **sp != '@') {
 		return true;
 	}
+	const char *path = *sp + 1;
+	char absolute[PATH_MAX];
+	if (base != NULL && *path != '/' && *path != '\0' &&
+	    strcmp(path, "-") != 0) {
+		if (*base == '\0') {
+			LOGE_F("%s: launch directory unavailable for relative credential path",
+			       name);
+			return false;
+		}
+		const int n = snprintf(
+			absolute, sizeof(absolute), "%s/%s",
+			strcmp(base, "/") == 0 ? "" : base, path);
+		if (n < 0 || (size_t)n >= sizeof(absolute)) {
+			LOGE_F("%s: credential pathname too long", name);
+			return false;
+		}
+		path = absolute;
+	}
 	size_t len;
-	char *const content = read_file(name, *sp + 1, &len);
+	char *const content = read_file(name, path, &len);
 	if (content == NULL) {
 		LOGE_F("failed to inline PEM field: %s", name);
 		return false;
@@ -1533,33 +1544,27 @@ static bool inline_field(char **restrict sp, const char *restrict name)
 		conf_free_sensitive(content, CONF_MAXSIZE + 1);
 		return false;
 	}
+	if (content[0] == '@') {
+		LOGE_F("%s: nested file reference", name);
+		conf_free_sensitive(content, CONF_MAXSIZE + 1);
+		return false;
+	}
 	free(*sp);
 	*sp = content;
 	return true;
 }
 
-/* Append cert plus a newline separator to bundle, returning the new offset. */
-static size_t bundle_append(char *restrict bundle, size_t pos, const char *cert)
+bool conf_inline_pem(struct config *conf, const char *base)
 {
-	const size_t len = strlen(cert);
-	/* Copy the cert together with its terminator, then overwrite the
-	 * terminator with the newline separator. */
-	memcpy(bundle + pos, cert, len + 1);
-	pos += len;
-	bundle[pos++] = '\n';
-	return pos;
-}
-
-bool conf_inline_pem(struct config *conf)
-{
-	if (!inline_field(&conf->tls_cert, "tls.cert") ||
-	    !inline_field(&conf->tls_key, "tls.key")) {
+	if (!inline_field(&conf->tls_cert, "tls.cert", base) ||
+	    !inline_field(&conf->tls_key, "tls.key", base)) {
 		return false;
 	}
 
 	/* Inline @path references in the global trusted certs. */
 	for (size_t i = 0; i < conf->tls_authcerts_count; i++) {
-		if (!inline_field(&conf->tls_authcerts[i], "tls.authcerts")) {
+		if (!inline_field(
+			    &conf->tls_authcerts[i], "tls.authcerts", base)) {
 			return false;
 		}
 	}
@@ -1573,36 +1578,13 @@ bool conf_inline_pem(struct config *conf)
 		if (e->hex[0] != '@') {
 			continue;
 		}
-		if (!inline_field(&e->hex, "tls.psk")) {
+		if (!inline_field(&e->hex, "tls.psk", base)) {
 			return false;
 		}
 		psk_trim(e->hex);
 		if (!conf_check_psk_key(e)) {
 			return false;
 		}
-	}
-
-	/* Build the concatenated PEM bundle from all certs. */
-	{
-		size_t total = 0;
-		for (size_t i = 0; i < conf->tls_authcerts_count; i++) {
-			total += strlen(conf->tls_authcerts[i]) + 1;
-		}
-		char *bundle = NULL;
-		if (total > 0) {
-			bundle = malloc(total + 1);
-			if (bundle == NULL) {
-				LOGOOM();
-				return false;
-			}
-			size_t pos = 0;
-			for (size_t i = 0; i < conf->tls_authcerts_count; i++) {
-				pos = bundle_append(
-					bundle, pos, conf->tls_authcerts[i]);
-			}
-			bundle[pos] = '\0';
-		}
-		conf->tls_authcerts_bundle = bundle;
 	}
 
 	return true;
@@ -1622,11 +1604,6 @@ void conf_erase_credentials(const struct config *restrict conf)
 				conf->tls_authcerts[i],
 				strlen(conf->tls_authcerts[i]));
 		}
-	}
-	if (conf->tls_authcerts_bundle != NULL) {
-		tls_secure_erase(
-			conf->tls_authcerts_bundle,
-			strlen(conf->tls_authcerts_bundle));
 	}
 	/* The hex form is what struct config holds, so strlen covers it; the
 	 * decoded copies live in struct psk_table and are erased with it. */
@@ -1663,7 +1640,6 @@ void conf_free(struct config *restrict conf)
 		free(conf->tls_authcerts[i]);
 	}
 	free((void *)conf->tls_authcerts);
-	free(conf->tls_authcerts_bundle);
 	for (size_t i = 0; i < conf->tls_psk_count; i++) {
 		free(conf->tls_psk[i].id);
 		free(conf->tls_psk[i].hex);
