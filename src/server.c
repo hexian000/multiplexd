@@ -180,14 +180,16 @@ static const struct table_opts SESSION_TABLE_OPTS = {
 	.flags = 0,
 };
 
-static bool server_register_tunnel(struct server *s, struct tunnel *t)
+static bool
+server_register_tunnel(struct server *s, struct tunnel *t, size_t identity_slot)
 {
 	struct server_tunnel *const owned = malloc(sizeof(*owned));
 	if (owned == NULL) {
 		LOGOOM();
 		return false;
 	}
-	*owned = (struct server_tunnel){ .t = t };
+	*owned = (struct server_tunnel){ .t = t,
+					 .identity_slot = identity_slot };
 	void *elem = owned;
 	s->live_tunnels = table_set(s->live_tunnels, t, &elem);
 	if (elem != NULL) {
@@ -600,6 +602,12 @@ static void server_update_identity_pool(
 	if (peer_id != NULL && table_find(srv->identities, peer_id, &elem)) {
 		sl = elem;
 	}
+	void *owned = NULL;
+	(void)table_find(srv->live_tunnels, t, &owned);
+	struct server_tunnel *const entry = owned;
+	if (sl != NULL && entry != NULL && entry->pool == sl) {
+		return;
+	}
 	identity_pools_remove_except(srv, t, sl);
 	if (sl == NULL) {
 		/* Plain mux_connect needs no identity pool. An identity dial-out
@@ -627,9 +635,8 @@ static void server_update_identity_pool(
 			return;
 		}
 	}
-	void *owned = NULL;
-	if (table_find(srv->live_tunnels, t, &owned)) {
-		((struct server_tunnel *)owned)->pool = sl;
+	if (entry != NULL) {
+		entry->pool = sl;
 	}
 }
 
@@ -1080,7 +1087,7 @@ server_new_session_id(const struct server *restrict s, unsigned char *sid)
 
 static bool server_register_session(struct server *s, struct tunnel *t)
 {
-	if (!server_register_tunnel(s, t)) {
+	if (!server_register_tunnel(s, t, SIZE_MAX)) {
 		tunnel_close(t);
 		return false;
 	}
@@ -1254,24 +1261,25 @@ static const struct tunnel_callbacks client_callbacks = {
 };
 
 #if WITH_TLS
+static const struct psk_table_entry *psk_entry_by_label(
+	const struct psk_table *restrict t, const char *restrict label)
+{
+	void *entry;
+	return table_find(t->by_label, label, &entry) ? entry : NULL;
+}
+
 /* tls_psk_lookup_fn: resolve a label the client offered to its key. */
 static bool server_psk_lookup(
 	void *ctx, const char *identity, unsigned char *key, size_t *key_len)
 {
-	const struct psk_table *const restrict t = ctx;
-	for (size_t i = 0; i < t->count; i++) {
-		const struct psk_table_entry *const restrict e = &t->entries[i];
-		if (strcmp(e->label, identity) != 0) {
-			continue;
-		}
-		if (*key_len < e->key_len) {
-			return false;
-		}
-		memcpy(key, e->key, e->key_len);
-		*key_len = e->key_len;
-		return true;
+	const struct psk_table_entry *const e =
+		psk_entry_by_label(ctx, identity);
+	if (e == NULL || *key_len < e->key_len) {
+		return false;
 	}
-	return false;
+	memcpy(key, e->key, e->key_len);
+	*key_len = e->key_len;
+	return true;
 }
 
 /* tls_config.psk_lookup_ctx_hold/_release adapters: the table is opaque to the
@@ -1489,6 +1497,7 @@ static void drain_tunnel_cb(struct tunnel *t, void *ctx)
 		.local_socket = d->new_conf->tcp,
 		.update_forward_addr = d->forward_changed,
 		.forward_addr = d->new_conf->connect,
+		.identity = d->new_conf->identity.claim,
 		.verify_identity = d->new_conf->identity.verify,
 #if WITH_TLS
 		/* The dispatch transfers this reference into the adopted resolver. */
@@ -1566,94 +1575,6 @@ static void server_drain_tunnels(
 	(void)server_for_each_tunnel(s, drain_tunnel_cb, &dctx);
 }
 
-/* Resolve addr, optionally warn if it is a non-local (public) bind address,
- * start l on it, and log a NOTICE. reload only varies the error-message
- * wording (the config path is already validated, so a failure here on reload is
- * worth flagging as such). %.256s bounds the parse-error log: conf_schema.json
- * caps listen/mux_listen/api_listen at 261 octets, so it guards the log line,
- * not an attacker-sized string. Returns false (logged) on resolve/start
- * failure. */
-static bool server_bind_and_log(
-	struct listener *restrict l, struct ev_loop *restrict loop,
-	const char *addr, const char *conf_key, const char *kind,
-	const bool warn_if_public, const bool reload)
-{
-	union sockaddr_max sa;
-	if (!resolve_bindaddr(&sa, addr, SA_RESOLVE_TCP)) {
-		if (reload) {
-			LOGE_F("failed to parse %s address on reload: %.256s",
-			       conf_key, addr);
-		} else {
-			LOGE_F("failed to parse %s address: %.256s", conf_key,
-			       addr);
-		}
-		return false;
-	}
-	if (warn_if_public) {
-		const enum ipclass cls = sa_ipclassify(&sa.sa);
-		if (cls != IPCLASS_LOOPBACK && cls != IPCLASS_LINKLOCAL &&
-		    cls != IPCLASS_SITELOCAL) {
-			LOGW("binding API server to non-local address may be insecure");
-		}
-	}
-	if (!listener_start(l, loop, &sa.sa)) {
-		if (reload) {
-			LOGE_F("failed to restart %s listener on reload: %s",
-			       conf_key, addr);
-		} else {
-			LOGE_F("failed to start %s listener", conf_key);
-		}
-		return false;
-	}
-	if (LOGLEVEL(NOTICE)) {
-		char str[64];
-		(void)sa_format(str, sizeof(str), &sa.sa);
-		LOGN_F("listening on %s (%s)", str, kind);
-	}
-	return true;
-}
-
-/* The identity.listen entry conf has for peer id, or NULL if it has none. */
-static const struct identity_peer *
-conf_identity_peer(const struct config *restrict conf, const char *restrict id)
-{
-	for (size_t i = 0; i < conf->identity.peers_count; i++) {
-		const struct identity_peer *const restrict p =
-			&conf->identity.peers[i];
-		if (strcmp(p->id, id) == 0) {
-			return p;
-		}
-	}
-	return NULL;
-}
-
-/* True if peer p of one config listens on the very same address in other:
- * other names the same peer with an identical listen string (both NULL
- * included). Such a listener's socket survives a reload untouched. */
-static bool identity_peer_listen_kept(
-	const struct identity_peer *restrict p,
-	const struct config *restrict other)
-{
-	const struct identity_peer *const restrict q =
-		conf_identity_peer(other, p->id);
-	return q != NULL && strnull_eq(q->listen, p->listen);
-}
-
-/* The listener in old_tbl of old-config peer p when a reload to new_conf
- * releases its socket (p's listen changed or p was removed), else NULL. */
-static struct identity_listener *identity_listener_released(
-	const struct hashtable *restrict old_tbl,
-	const struct identity_peer *restrict p,
-	const struct config *restrict new_conf)
-{
-	void *elem;
-	if (p->listen == NULL || identity_peer_listen_kept(p, new_conf) ||
-	    !table_find(old_tbl, p->id, &elem)) {
-		return NULL;
-	}
-	return elem;
-}
-
 /* A listening socket prepared for a reload but not yet armed: the bound
  * descriptor together with the address it was bound to. Carrying the resolved
  * address forward lets the commit step name the socket it actually installed
@@ -1673,6 +1594,7 @@ struct server_prepared_listener {
 };
 
 struct server_released_identity {
+	bool kept;
 	struct identity_listener *listener;
 	union sockaddr_max sa;
 };
@@ -1711,27 +1633,26 @@ static void server_listener_reload_abort(
 	struct server *restrict s,
 	struct server_listener_reload *restrict reload)
 {
-	struct server_prepared_listener *prepared[] = {
-		&reload->local,
-		&reload->mux,
-		&reload->api,
+	const struct {
+		struct server_prepared_listener *prepared;
+		struct listener *live;
+		const char *key;
+	} listeners[] = {
+		{ &reload->local, &s->local_listener, "listen" },
+		{ &reload->mux, &s->mux_listener, "mux_listen" },
+		{ &reload->api, &s->api_listener, "api_listen" },
 	};
-	struct listener *live[] = {
-		&s->local_listener,
-		&s->mux_listener,
-		&s->api_listener,
-	};
-	const char *keys[] = { "listen", "mux_listen", "api_listen" };
-	for (size_t i = 0; i < ARRAY_SIZE(prepared); i++) {
-		if (prepared[i]->fd >= 0) {
-			socket_close(prepared[i]->fd);
+	for (size_t i = 0; i < ARRAY_SIZE(listeners); i++) {
+		if (listeners[i].prepared->fd >= 0) {
+			socket_close(listeners[i].prepared->fd);
 		}
 	}
-	for (size_t i = 0; i < ARRAY_SIZE(prepared); i++) {
-		if (prepared[i]->released) {
+	for (size_t i = 0; i < ARRAY_SIZE(listeners); i++) {
+		if (listeners[i].prepared->released) {
 			server_restore_listener(
-				live[i], s->loop, &prepared[i]->old_sa,
-				keys[i]);
+				listeners[i].live, s->loop,
+				&listeners[i].prepared->old_sa,
+				listeners[i].key);
 		}
 	}
 	for (size_t i = 0; i < reload->num_identities; i++) {
@@ -1758,8 +1679,8 @@ static bool server_release_listener(
 {
 	if (addr != NULL) {
 		if (!resolve_bindaddr(&prepared->sa, addr, SA_RESOLVE_TCP)) {
-			LOGE_F("failed to parse %s address on reload: %.256s",
-			       conf_key, addr);
+			LOGE_F("failed to parse %s address: %.256s", conf_key,
+			       addr);
 			return false;
 		}
 		if (warn_if_public) {
@@ -1784,31 +1705,31 @@ static bool server_release_listener(
 	return true;
 }
 
+static bool listener_port_is_ephemeral(const union sockaddr_max *sa)
+{
+	return sa->sa.sa_family == AF_INET ? sa->in.sin_port == 0 :
+					     sa->in6.sin6_port == 0;
+}
+
 static bool server_prepare_listener(
 	struct server_prepared_listener *restrict prepared,
 	const struct conf_socket_opts *restrict socket_opts, const char *addr,
-	const char *conf_key)
+	const char *conf_key, const bool ephemeral)
 {
-	if (addr == NULL || prepared->unchanged) {
+	if (addr == NULL || prepared->unchanged ||
+	    listener_port_is_ephemeral(&prepared->sa) != ephemeral) {
 		return true;
 	}
 	prepared->fd = listener_open(socket_opts, &prepared->sa.sa);
 	if (prepared->fd < 0) {
-		LOGE_F("failed to restart %s listener on reload: %s", conf_key,
-		       addr);
+		LOGE_F("failed to bind %s listener: %s", conf_key, addr);
 		return false;
 	}
 	return true;
 }
 
-/* Bind the replacement sockets for every listener whose address changed, so a
- * failure is reported with every live listener serving as before.  The local
- * and mux listeners take their options from @p new_conf, which is what
- * server_apply_config repoints them to; the API listener keeps the dedicated
- * profile server_new() gave it, which no reload replaces, so binding its
- * replacement with the listener's own options keeps the socket and its
- * listener describing the same thing. */
-static bool server_prepare_listeners(
+/* Release every changing socket before binding any replacement. */
+static bool server_release_listeners(
 	struct server *restrict s, const struct config *restrict old_conf,
 	const struct config *restrict new_conf,
 	struct server_listener_reload *restrict reload)
@@ -1841,42 +1762,72 @@ static bool server_prepare_listeners(
 		    new_conf->api_listen, "api_listen", true)) {
 		goto fail;
 	}
+	if (n == 0) {
+		return true;
+	}
+	/* The live table maps each new peer directly to its old record. Keep
+	 * that match through activation and rollback, even if the order changed. */
+	for (size_t i = 0; i < new_conf->identity.peers_count; i++) {
+		const struct identity_peer *const p =
+			&new_conf->identity.peers[i];
+		void *elem;
+		if (table_find(s->identities, p->id, &elem)) {
+			const struct identity_listener *const sl = elem;
+			const size_t old = sl->peer_index;
+			reload->identities[old].kept = strnull_eq(
+				old_conf->identity.peers[old].listen,
+				p->listen);
+		}
+	}
 	for (size_t i = 0; i < n; i++) {
 		struct server_released_identity *const saved =
 			&reload->identities[i];
-		saved->listener = identity_listener_released(
-			s->identities, &old_conf->identity.peers[i], new_conf);
-		if (saved->listener == NULL) {
+		const struct identity_peer *const p =
+			&old_conf->identity.peers[i];
+		void *elem;
+		if (saved->kept || p->listen == NULL ||
+		    !table_find(s->identities, p->id, &elem)) {
 			continue;
 		}
+		saved->listener = elem;
 		if (!listener_get_addr(&saved->listener->listener, &saved->sa)) {
 			saved->sa.sa.sa_family = AF_UNSPEC;
 		}
 		listener_stop(&saved->listener->listener, s->loop);
-	}
-	if (!strnull_eq(old_conf->listen, new_conf->listen) &&
-	    !server_prepare_listener(
-		    &reload->local, &new_conf->tcp, new_conf->listen,
-		    "listen")) {
-		goto fail;
-	}
-	if (!strnull_eq(old_conf->mux_listen, new_conf->mux_listen) &&
-	    !server_prepare_listener(
-		    &reload->mux, &new_conf->mux_tcp, new_conf->mux_listen,
-		    "mux_listen")) {
-		goto fail;
-	}
-	if (!strnull_eq(old_conf->api_listen, new_conf->api_listen) &&
-	    !server_prepare_listener(
-		    &reload->api, s->api_listener.socket_opts,
-		    new_conf->api_listen, "api_listen")) {
-		goto fail;
 	}
 	return true;
 
 fail:
 	server_listener_reload_abort(s, reload);
 	return false;
+}
+
+/* Local and mux sockets take the new config's options. The API listener
+ * keeps the dedicated socket options it received at startup. */
+static bool server_prepare_top_listeners(
+	struct server *s, const struct config *old_conf,
+	const struct config *new_conf, struct server_listener_reload *reload,
+	const bool ephemeral)
+{
+	if (!strnull_eq(old_conf->listen, new_conf->listen) &&
+	    !server_prepare_listener(
+		    &reload->local, &new_conf->tcp, new_conf->listen, "listen",
+		    ephemeral)) {
+		return false;
+	}
+	if (!strnull_eq(old_conf->mux_listen, new_conf->mux_listen) &&
+	    !server_prepare_listener(
+		    &reload->mux, &new_conf->mux_tcp, new_conf->mux_listen,
+		    "mux_listen", ephemeral)) {
+		return false;
+	}
+	if (!strnull_eq(old_conf->api_listen, new_conf->api_listen) &&
+	    !server_prepare_listener(
+		    &reload->api, s->api_listener.socket_opts,
+		    new_conf->api_listen, "api_listen", ephemeral)) {
+		return false;
+	}
+	return true;
 }
 
 static void server_commit_listener(
@@ -1925,65 +1876,40 @@ static void server_reload_listeners(
 	}
 }
 
-/* Resolve listen, start sl's identity listener, and log a NOTICE tagged with
- * id. reload only varies the error-message wording. Returns false (logged) on a
- * resolve/start failure. */
+/* Start the listener on the address already selected by the resolver. */
 static bool identity_bind_and_log(
 	struct identity_listener *restrict sl, struct ev_loop *loop,
-	const char *restrict listen, const char *restrict id, const bool reload)
+	const union sockaddr_max *addr, const struct identity_peer *peer)
 {
-	union sockaddr_max addr;
-	if (!resolve_bindaddr(&addr, listen, SA_RESOLVE_TCP)) {
-		if (reload) {
-			LOGE_F("failed to parse identity listen address on reload: %.256s",
-			       listen);
-		} else {
-			LOGE_F("failed to parse identity listen address: %.256s",
-			       listen);
-		}
-		return false;
-	}
 	char esc[IDENTITY_ESCAPED_MAX];
-	escape_identity(esc, sizeof(esc), id, ESCAPE_PLAIN);
-	if (!listener_start(&sl->listener, loop, &addr.sa)) {
-		if (reload) {
-			LOGE_F("failed to restart identity listener for \"%s\" on reload",
-			       esc);
-		} else {
-			LOGE_F("failed to start identity listener for \"%s\" at %s",
-			       esc, listen);
-		}
+	escape_identity(esc, sizeof(esc), peer->id, ESCAPE_PLAIN);
+	if (!listener_start(&sl->listener, loop, &addr->sa)) {
+		LOGE_F("failed to start identity listener for \"%s\" at %s",
+		       esc, peer->listen);
 		return false;
 	}
 	if (LOGLEVEL(NOTICE)) {
 		char str[64];
-		(void)sa_format(str, sizeof(str), &addr.sa);
+		(void)sa_format(str, sizeof(str), &addr->sa);
 		LOGN_F("identity \"%s\" listening on %s (TCP)", esc, str);
 	}
 	return true;
 }
 
-/* Resolve listen and (re)start sl's identity listener, logging the outcome. */
-static bool identity_listener_start(
-	struct identity_listener *restrict sl, struct ev_loop *loop,
-	const char *restrict listen, const char *restrict id)
-{
-	return identity_bind_and_log(sl, loop, listen, id, true);
-}
-
-/* Allocate the identity listener for peer id with an empty pool and no socket
+/* Allocate the identity listener for the configured peer with an empty pool and no socket
  * yet; accepted connections take their options from conf. NULL on OOM
  * (logged). */
 static struct identity_listener *identity_listener_new(
 	struct server *restrict s, const struct config *restrict conf,
-	const char *id)
+	const size_t peer_index)
 {
 	struct identity_listener *const restrict sl = malloc(sizeof(*sl));
 	if (sl == NULL) {
 		LOGOOM();
 		return NULL;
 	}
-	sl->peer_identity = id;
+	sl->peer_identity = conf->identity.peers[peer_index].id;
+	sl->peer_index = peer_index;
 	sl->udp = NULL;
 	sl->tunnels = NULL;
 	sl->num_tunnels = 0;
@@ -2012,7 +1938,7 @@ server_stop_identity_listeners(struct server *restrict s, struct ev_loop *loop)
  * with the top-level listeners after closing all prepared replacements. */
 static void server_reload_identities_abort(
 	struct server *s, const struct config *restrict old_conf,
-	const struct config *restrict new_conf, struct hashtable *new_tbl)
+	const struct server_listener_reload *reload, struct hashtable *new_tbl)
 {
 	struct hashtable *const old_tbl = s->identities;
 	size_t cursor = 0;
@@ -2028,7 +1954,7 @@ static void server_reload_identities_abort(
 	for (size_t i = 0; i < old_conf->identity.peers_count; i++) {
 		const struct identity_peer *const p =
 			&old_conf->identity.peers[i];
-		if (identity_peer_listen_kept(p, new_conf) ||
+		if (reload->identities[i].kept ||
 		    !table_find(old_tbl, p->id, &elem)) {
 			continue;
 		}
@@ -2045,23 +1971,29 @@ static void server_reload_identities_abort(
  * removed peers are discarded after publishing the new table. On failure the
  * running table is retained and replacement sockets are stopped; the caller
  * restores the old addresses and rejects the reload. */
-static bool server_reload_identities(
+static bool server_bind_listeners(
 	struct server *s, const struct config *restrict old_conf,
-	const struct config *restrict new_conf)
+	const struct config *restrict new_conf,
+	struct server_listener_reload *reload)
 {
 	struct hashtable *const old_tbl = s->identities;
 	const size_t new_np = new_conf->identity.peers_count;
 	/* Build the replacement table before touching any listener. */
 	struct hashtable *new_tbl = NULL;
+	struct pending_listener {
+		struct identity_listener *listener;
+		union sockaddr_max sa;
+	} *pending = NULL;
 	if (new_np > 0) {
 		new_tbl = table_new(&(struct table_opts){
 			.hash = TABLE_OPTS_STR.hash,
 			.eq = TABLE_OPTS_STR.eq,
 			.flags = TABLE_FAST,
 		});
-		if (new_tbl == NULL) {
+		pending = calloc(new_np, sizeof(*pending));
+		if (new_tbl == NULL || pending == NULL) {
 			LOGOOM();
-			return false;
+			goto fail;
 		}
 	}
 	for (size_t i = 0; i < new_np; i++) {
@@ -2073,7 +2005,7 @@ static bool server_reload_identities(
 		if (retained) {
 			sl = elem;
 		} else {
-			sl = identity_listener_new(s, new_conf, p->id);
+			sl = identity_listener_new(s, new_conf, i);
 			if (sl == NULL) {
 				goto fail;
 			}
@@ -2088,25 +2020,44 @@ static bool server_reload_identities(
 			goto fail;
 		}
 		ASSERT(slot == NULL);
-	}
-
-	for (size_t i = 0; i < new_np; i++) {
-		const struct identity_peer *restrict p =
-			&new_conf->identity.peers[i];
-		void *elem;
 		if (p->listen == NULL ||
-		    identity_peer_listen_kept(p, old_conf) ||
-		    !table_find(new_tbl, p->id, &elem)) {
+		    (retained && reload->identities[sl->peer_index].kept)) {
 			continue;
 		}
-		struct identity_listener *const restrict sl = elem;
-		sl->listener.socket_opts = &new_conf->tcp;
-		if (!identity_listener_start(sl, s->loop, p->listen, p->id)) {
-			server_reload_identities_abort(
-				s, old_conf, new_conf, new_tbl);
-			return false;
+		pending[i].listener = sl;
+		if (!resolve_bindaddr(
+			    &pending[i].sa, p->listen, SA_RESOLVE_TCP)) {
+			LOGE_F("failed to parse identity listen address: %.256s",
+			       p->listen);
+			goto fail;
 		}
 	}
+
+	/* Reserve all explicitly requested ports across roles before the kernel
+	 * can choose a port for any new ephemeral listener. */
+	for (int pass = 0; pass < 2; pass++) {
+		const bool ephemeral = pass != 0;
+		if (!server_prepare_top_listeners(
+			    s, old_conf, new_conf, reload, ephemeral)) {
+			goto fail;
+		}
+		for (size_t i = 0; i < new_np; i++) {
+			struct identity_listener *const sl =
+				pending[i].listener;
+			if (sl == NULL ||
+			    listener_port_is_ephemeral(&pending[i].sa) !=
+				    ephemeral) {
+				continue;
+			}
+			sl->listener.socket_opts = &new_conf->tcp;
+			if (!identity_bind_and_log(
+				    sl, s->loop, &pending[i].sa,
+				    &new_conf->identity.peers[i])) {
+				goto fail;
+			}
+		}
+	}
+	free(pending);
 
 	/* Publish the rebuilt table BEFORE discarding the removed peers.
 	 * identity_listener_discard() closes each removed peer's tunnels, and a
@@ -2129,16 +2080,15 @@ static bool server_reload_identities(
 #if WITH_THREADS
 	THRD_ASSERT(smtx_unlock(&s->accepted_mu));
 #endif
-	/* old_conf is freed once this reload returns, so every listener now
-	 * names its peer through the new table's key, which points into
-	 * new_conf, and takes new_conf's accepted-connection options. */
-	{
-		size_t cursor = 0;
-		const void *key;
+	/* Publish each new config record before freeing old_conf. */
+	for (size_t i = 0; i < new_np; i++) {
+		const struct identity_peer *const p =
+			&new_conf->identity.peers[i];
 		void *elem;
-		while (table_next(new_tbl, &cursor, &key, &elem)) {
-			struct identity_listener *const restrict sl = elem;
-			sl->peer_identity = key;
+		if (table_find(new_tbl, p->id, &elem)) {
+			struct identity_listener *const sl = elem;
+			sl->peer_identity = p->id;
+			sl->peer_index = i;
 			sl->listener.socket_opts = &new_conf->tcp;
 		}
 	}
@@ -2156,8 +2106,24 @@ static bool server_reload_identities(
 	return true;
 
 fail:
-	server_reload_identities_abort(s, old_conf, new_conf, new_tbl);
+	free(pending);
+	server_reload_identities_abort(s, old_conf, reload, new_tbl);
 	return false;
+}
+
+/* Resolve and bind every socket before publishing the replacements. */
+static bool server_prepare_listeners(
+	struct server *s, const struct config *old_conf,
+	const struct config *new_conf, struct server_listener_reload *reload)
+{
+	if (!server_release_listeners(s, old_conf, new_conf, reload)) {
+		return false;
+	}
+	if (!server_bind_listeners(s, old_conf, new_conf, reload)) {
+		server_listener_reload_abort(s, reload);
+		return false;
+	}
+	return true;
 }
 
 /* Create a new outbound (client-mode) tunnel with the given connect address.
@@ -2165,8 +2131,9 @@ fail:
  * state built from it, which server_apply_config() swaps together, so one
  * tunnel never mixes two configs. Returns NULL on allocation or session-id
  * generation failure or capacity exhaustion. */
-static struct tunnel *
-server_new_client_tunnel(struct server *restrict s, const char *connect_addr)
+static struct tunnel *server_new_client_tunnel(
+	struct server *restrict s, const char *connect_addr,
+	size_t identity_slot)
 {
 	errno = 0;
 	const struct config *const restrict conf = s->conf;
@@ -2219,7 +2186,7 @@ server_new_client_tunnel(struct server *restrict s, const char *connect_addr)
 #endif
 	struct tunnel *const t = tunnel_new(&ctx, &opts);
 	const int create_error = errno;
-	if (t != NULL && !server_register_tunnel(s, t)) {
+	if (t != NULL && !server_register_tunnel(s, t, identity_slot)) {
 		tunnel_close(t);
 		errno = ENOMEM;
 		return NULL;
@@ -2246,7 +2213,8 @@ server_ensure_mux_tunnel(struct server *s, const struct config *restrict conf)
 	if (s->mux_tunnel != NULL || conf->mux_connect == NULL) {
 		return;
 	}
-	struct tunnel *const t = server_new_client_tunnel(s, conf->mux_connect);
+	struct tunnel *const t =
+		server_new_client_tunnel(s, conf->mux_connect, SIZE_MAX);
 	if (t == NULL) {
 		if (errno != ENOSPC) {
 			LOGE("failed to create mux tunnel");
@@ -2272,7 +2240,7 @@ static void server_start_identity_tunnel(
 	struct server *s, const struct config *restrict conf, const size_t i)
 {
 	struct tunnel *const t =
-		server_new_client_tunnel(s, conf->identity.mux_connect[i]);
+		server_new_client_tunnel(s, conf->identity.mux_connect[i], i);
 	if (t == NULL) {
 		if (errno != ENOSPC) {
 			LOGE_F("failed to create identity tunnel[%zu]", i);
@@ -2343,6 +2311,13 @@ static void server_reload_identity_tunnels(
 
 bool server_apply_config(struct server *s, struct config *new_conf)
 {
+#if WITH_TLS
+	struct tls_context *new_server_tlsctx = NULL;
+	struct tls_context *new_client_tlsctx = NULL;
+	/* Rebuilt from the new config: the keys, and therefore their labels,
+	 * may have changed. */
+	struct psk_table *new_psk = NULL;
+#endif
 	/* Graceful shutdown has stopped every listener and told every tunnel to
 	 * shut down; a reload now would rebind listeners and dial tunnels that
 	 * nothing ever stops, so shutdown could only end at the force-exit
@@ -2350,66 +2325,31 @@ bool server_apply_config(struct server *s, struct config *new_conf)
 	 * still arrive here. */
 	if (s->shutting_down) {
 		LOGW("config reload rejected: server is shutting down");
-		conf_free(new_conf);
-		return false;
+		goto fail;
 	}
 #if WITH_TLS
 	/* Resolve relative references against the same directory as startup. */
 	if (!conf_inline_pem(new_conf, s->credential_base)) {
 		LOGE("failed to load PEM references during reload");
-		conf_free(new_conf);
-		return false;
+		goto fail;
 	}
-	struct tls_context *new_server_tlsctx = NULL;
-	struct tls_context *new_client_tlsctx = NULL;
-	/* Rebuilt from the new config: the keys, and therefore their labels,
-	 * may have changed. */
-	struct psk_table *new_psk = NULL;
 	if (new_conf->tls_psk_count > 0) {
 		new_psk = server_psk_table_new(new_conf);
 		if (new_psk == NULL) {
-			conf_free(new_conf);
-			return false;
+			goto fail;
 		}
 	}
 	if (!server_make_tls_contexts(
 		    new_conf, new_psk, &new_server_tlsctx,
 		    &new_client_tlsctx)) {
-		server_psk_table_free(new_psk);
-		conf_free(new_conf);
-		return false;
+		goto fail;
 	}
 #endif /* WITH_TLS */
 
-	struct server_listener_reload listener_reload;
-	if (!server_prepare_listeners(s, s->conf, new_conf, &listener_reload)) {
-#if WITH_TLS
-		if (new_server_tlsctx != NULL) {
-			tls_ctx_free(new_server_tlsctx);
-		}
-		if (new_client_tlsctx != NULL) {
-			tls_ctx_free(new_client_tlsctx);
-		}
-		server_psk_table_free(new_psk);
-#endif
-		conf_free(new_conf);
-		return false;
-	}
-
 	struct config *const old_conf = s->conf;
-	if (!server_reload_identities(s, old_conf, new_conf)) {
-		server_listener_reload_abort(s, &listener_reload);
-#if WITH_TLS
-		if (new_server_tlsctx != NULL) {
-			tls_ctx_free(new_server_tlsctx);
-		}
-		if (new_client_tlsctx != NULL) {
-			tls_ctx_free(new_client_tlsctx);
-		}
-		server_psk_table_free(new_psk);
-#endif
-		conf_free(new_conf);
-		return false;
+	struct server_listener_reload listener_reload;
+	if (!server_prepare_listeners(s, old_conf, new_conf, &listener_reload)) {
+		goto fail;
 	}
 
 	server_drain_tunnels(
@@ -2475,6 +2415,15 @@ bool server_apply_config(struct server *s, struct config *new_conf)
 	LOGN("config reloaded");
 	server_evlogf(s, "config reloaded");
 	return true;
+
+fail:
+#if WITH_TLS
+	tls_ctx_free(new_server_tlsctx);
+	tls_ctx_free(new_client_tlsctx);
+	server_psk_table_free(new_psk);
+#endif
+	conf_free(new_conf);
+	return false;
 }
 
 static void server_reload(struct server *s)
@@ -2781,7 +2730,7 @@ struct server *server_new(struct ev_loop *loop, struct config *conf)
 	}
 #endif /* WITH_TLS */
 
-	/* Initialised here rather than in server_start so that a start failing
+	/* Initialized here rather than in server_start so that a start failing
 	 * partway can already kick it; it stays stopped until something does. */
 	ev_timer_init(
 		&srv->w_maintenance, maintenance_cb, MAINTENANCE_INTERVAL,
@@ -2810,7 +2759,7 @@ struct server *server_new(struct ev_loop *loop, struct config *conf)
 	ev_async_init(&srv->w_async, relay_async_cb);
 	srv->w_async.data = srv;
 	/* Armed here rather than in server_start(): server_apply_config() creates
-	 * and starts tunnels on its own, so signalling threads can exist before
+	 * and starts tunnels on its own, so signaling threads can exist before
 	 * (or without) the server ever starting. ev_async_start is also what makes
 	 * libev arm the loop's internal pipe watcher, and ev_async_send onto an
 	 * unarmed one aborts the next ev_run(). Nothing below can fail, so this
@@ -2822,41 +2771,20 @@ struct server *server_new(struct ev_loop *loop, struct config *conf)
 	return srv;
 }
 
-/* Start a single listener bound to addr.  If warn_if_public is true, emit
- * a security warning when the resolved address is not loopback/link-local/
- * site-local.  Returns false on failure (error already logged). */
-static bool server_start_one_listener(
-	struct listener *restrict l, struct ev_loop *restrict loop,
-	const char *addr, const char *conf_key, const char *kind,
-	const bool warn_if_public)
+static bool server_start_listeners(struct server *s)
 {
-	return server_bind_and_log(
-		l, loop, addr, conf_key, kind, warn_if_public, false);
-}
-
-static bool server_start_listeners(struct server *restrict s)
-{
-	struct ev_loop *const restrict loop = s->loop;
-	const struct config *const restrict conf = s->conf;
-
-	if (conf->listen != NULL &&
-	    !server_start_one_listener(
-		    &s->local_listener, loop, conf->listen, "listen", "TCP",
-		    false)) {
+	/* A fresh server has no prior listeners. A config applied before
+	 * startup may already have populated the identity table. */
+	struct config previous = { 0 };
+	if (s->identities != NULL) {
+		previous.identity = s->conf->identity;
+	}
+	struct server_listener_reload listeners;
+	if (!server_prepare_listeners(s, &previous, s->conf, &listeners)) {
 		return false;
 	}
-	if (conf->mux_listen != NULL &&
-	    !server_start_one_listener(
-		    &s->mux_listener, loop, conf->mux_listen, "mux_listen",
-		    "mux", false)) {
-		return false;
-	}
-	if (conf->api_listen != NULL &&
-	    !server_start_one_listener(
-		    &s->api_listener, loop, conf->api_listen, "api_listen",
-		    "API server", true)) {
-		return false;
-	}
+	server_reload_listeners(s, &previous, s->conf, &listeners);
+	free(listeners.identities);
 	return true;
 }
 
@@ -2866,7 +2794,8 @@ static bool server_start_mux_tunnel(struct server *s)
 	if (conf->mux_connect == NULL) {
 		return true;
 	}
-	struct tunnel *const t = server_new_client_tunnel(s, conf->mux_connect);
+	struct tunnel *const t =
+		server_new_client_tunnel(s, conf->mux_connect, SIZE_MAX);
 	if (t == NULL) {
 		if (errno == ENOSPC) {
 			LOGW("session capacity exhausted; deferring configured mux tunnel");
@@ -2882,51 +2811,6 @@ static bool server_start_mux_tunnel(struct server *s)
 		server_unregister_tunnel(s, t);
 		tunnel_close(t);
 		return false;
-	}
-	return true;
-}
-
-/* Identity listeners: one per identity.listen entry; tunnels are wired at
- * handshake time, keyed by the peer's announced identity. */
-static bool server_start_identity_listeners(struct server *restrict s)
-{
-	struct ev_loop *const restrict loop = s->loop;
-	const struct config *const restrict conf = s->conf;
-	const size_t n = conf->identity.peers_count;
-	if (n == 0) {
-		return true;
-	}
-	s->identities = table_new(&(struct table_opts){
-		.hash = TABLE_OPTS_STR.hash,
-		.eq = TABLE_OPTS_STR.eq,
-		.flags = TABLE_FAST,
-	});
-	if (s->identities == NULL) {
-		LOGOOM();
-		return false;
-	}
-	for (size_t i = 0; i < n; i++) {
-		const struct identity_peer *restrict p =
-			&conf->identity.peers[i];
-		struct identity_listener *restrict sl =
-			identity_listener_new(s, conf, p->id);
-		if (sl == NULL) {
-			return false;
-		}
-		void *elem = sl;
-		s->identities = table_set(s->identities, p->id, &elem);
-		if (elem == sl) {
-			free(sl);
-			LOGOOM();
-			return false;
-		}
-		ASSERT(elem == NULL);
-		if (p->listen == NULL) {
-			continue;
-		}
-		if (!identity_bind_and_log(sl, loop, p->listen, p->id, false)) {
-			return false;
-		}
 	}
 	return true;
 }
@@ -2954,7 +2838,7 @@ static bool server_start_identity_tunnels(struct server *s)
 	s->num_identity_tunnels = n;
 	for (size_t i = 0; i < n; i++) {
 		struct tunnel *const t = server_new_client_tunnel(
-			s, conf->identity.mux_connect[i]);
+			s, conf->identity.mux_connect[i], i);
 		if (t == NULL) {
 			if (errno == ENOSPC) {
 				LOGW_F("session capacity exhausted; deferring configured identity tunnel[%zu]",
@@ -2999,7 +2883,6 @@ bool server_start(struct server *s)
 	}
 
 	if (!server_start_listeners(s) || !server_start_mux_tunnel(s) ||
-	    !server_start_identity_listeners(s) ||
 	    !server_start_identity_tunnels(s) ||
 	    !server_sync_udp_listeners(s)) {
 		return false;
@@ -3457,12 +3340,14 @@ static bool identity_listener_has_dialout(
 		if (t == s->mux_tunnel && s->conf->mux_connect != NULL) {
 			return true;
 		}
-		const size_t n =
-			MIN(s->num_identity_tunnels,
-			    s->conf->identity.mux_connect_count);
-		for (size_t j = 0; j < n; j++) {
-			if (s->identity_tunnels[j] == t &&
-			    s->conf->identity.mux_connect[j] != NULL) {
+		void *elem;
+		if (table_find(s->live_tunnels, t, &elem)) {
+			const struct server_tunnel *const owned = elem;
+			const size_t slot = owned->identity_slot;
+			if (slot < s->conf->identity.mux_connect_count &&
+			    slot < s->num_identity_tunnels &&
+			    s->identity_tunnels[slot] == t &&
+			    s->conf->identity.mux_connect[slot] != NULL) {
 				return true;
 			}
 		}
@@ -3562,6 +3447,12 @@ struct psk_table *server_psk_table_new(const struct config *restrict conf)
 		LOGOOM();
 		return NULL;
 	}
+	t->by_label = table_new(&TABLE_OPTS_STR);
+	if (t->by_label == NULL) {
+		LOGOOM();
+		free(t);
+		return NULL;
+	}
 #if WITH_THREADS
 	atomic_init(&t->holds, (size_t)1);
 #else
@@ -3588,6 +3479,27 @@ struct psk_table *server_psk_table_new(const struct config *restrict conf)
 				esc, sizeof(esc), src->id, ESCAPE_PLAIN);
 			LOGE_F("tls.psk.%s: failed to derive the identity label",
 			       esc);
+			server_psk_table_free(t);
+			return NULL;
+		}
+		void *previous = e;
+		t->by_label = table_set(t->by_label, e->label, &previous);
+		if (previous == e) {
+			LOGOOM();
+			server_psk_table_free(t);
+			return NULL;
+		}
+		if (previous != NULL) {
+			const struct psk_table_entry *const owner = previous;
+			char esc[IDENTITY_ESCAPED_MAX];
+			char owner_esc[IDENTITY_ESCAPED_MAX];
+			escape_identity(
+				esc, sizeof(esc), src->id, ESCAPE_PLAIN);
+			escape_identity(
+				owner_esc, sizeof(owner_esc), owner->identity,
+				ESCAPE_PLAIN);
+			LOGE_F("tls.psk.%s: identity label conflicts with tls.psk.%s",
+			       esc, owner_esc);
 			server_psk_table_free(t);
 			return NULL;
 		}
@@ -3635,6 +3547,7 @@ void server_psk_table_release(struct psk_table *restrict t)
 	for (size_t i = 0; i < t->count; i++) {
 		tls_secure_erase(t->entries[i].key, sizeof(t->entries[i].key));
 	}
+	table_free(t->by_label);
 	free(t);
 }
 
@@ -3644,11 +3557,7 @@ const char *server_psk_identity_of(
 	if (t == NULL) {
 		return NULL;
 	}
-	for (size_t i = 0; i < t->count; i++) {
-		if (strcmp(t->entries[i].label, label) == 0) {
-			return t->entries[i].identity;
-		}
-	}
-	return NULL;
+	const struct psk_table_entry *const e = psk_entry_by_label(t, label);
+	return e != NULL ? e->identity : NULL;
 }
 #endif /* WITH_TLS */

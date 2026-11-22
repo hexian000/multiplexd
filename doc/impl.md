@@ -1189,11 +1189,11 @@ is that identity becomes a routing key.
 
 | Item                                | Implementation note                                                                                            |
 | ----------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Hello payload                       | When configured, hello carries `extensions.identity = <claimed-id>` from `mux_session_opts.identity`.          |
+| Hello payload                       | The hello carries the session's claim in `extensions.identity` when present. A resume ClientHello uses the claim associated with its session ID. |
 | Latched state                       | The peer's identity is stored in `handshake_ctx.peer_identity` for the session lifetime.                       |
 | Server-side routing                 | Accepted sessions are wired to the matching service listener by peer identity.                                 |
 | Client-side routing                 | `server_on_established()` maps the peer identity returned in `ServerHello` to the matching `identity.listen` entry and wires the dialed tunnel into that pool; `tunnel.c`'s `handle_connected()` runs on the tunnel thread and only formats the diagnostic tag from the same identity. |
-| Config role: `identity.claim`       | local node identity, sent in every hello                                                                       |
+| Config role: `identity.claim`       | Supplies the initial claim through `mux_session_opts.identity`. On reload, `mux_handshake_set_next_identity()` saves a changed claim for the next fresh outbound ClientHello. Removing the claim omits `extensions.identity` from that hello. |
 | Config role: `identity.mux_connect` | one outbound mux session per entry                                                                             |
 | Config role: `identity.listen`      | local listener keyed by peer identity                                                                          |
 | Config role: `identity.verify`      | bind the claim to the peer certificate; carried per-tunnel in `tunnel.verify_identity` (set at creation, refreshed by `reload_task`) |
@@ -1443,9 +1443,9 @@ flowchart TD
   S -- yes --> Z2([Reject: discard new config])
   S -- no --> C[Build new TLS contexts]
   C -- TLS error --> Z2
-  C -- ok --> P[Bind replacement listeners]
+  C -- ok --> P[Release changing listeners]
   P -- error --> Z3([Reject: restore released listeners\ndiscard new config])
-  P -- ok --> R[Rebuild identity listener table]
+  P -- ok --> R[Build identity table and bind replacement listeners]
   R -- error --> Z3
   R -- ok --> D[Dispatch settings and conditional drain to live sessions]
   D --> E[Swap running config and TLS contexts]
@@ -1471,8 +1471,8 @@ The synchronous phase runs entirely on the server event loop, in the order below
 | API listener gate | `PUT /config` only: a body whose `api_listen` differs from the running value — a different string, or the field added or removed — is refused with 403 and discarded before anything is applied, so the API can never move its own listener; only SIGHUP can. The configured strings are compared as parsed, not resolved addresses. |
 | Shutdown gate    | Once SIGINT/SIGTERM has begun a graceful shutdown, every reload is refused and the new config discarded (`PUT /config` answers 500).                                            |
 | TLS rebuild      | `@path` PEM references are loaded, then the PSK table and the new TLS contexts are built from the new credentials. Any error aborts the reload.                                 |
-| Listener prepare | Each top-level listener (`listen`, `mux_listen`, `api_listen`) whose configured address changed gets its replacement socket bound but not yet armed, so a bind failure rejects the reload with the old listeners still serving. An address that resolves to the one already bound keeps the live socket. A different address on the same port overlaps the live socket, which is therefore closed just before that bind and bound back if the reload is then rejected, here or at the routing update. |
-| Routing update   | The identity-peer listener table is rebuilt from the new peer set. A peer kept with the same `listen` keeps its listener, socket and session pool untouched; the old sockets of changed and removed peers are all released before any replacement is bound, so peers may trade addresses. A bind failure (or OOM) rebinds the released sockets, undoes the listener prepare, and rejects the reload. A removed peer's sessions are closed immediately rather than drained. |
+| Listener release | The server releases changing and removed top-level and identity sockets as one batch, saving their bound addresses for rollback. A top-level listener whose new address resolves to its current bound address keeps its socket. An identity peer whose configured address stays the same keeps its socket and session pool. |
+| Routing update   | The server builds the new identity table and binds every replacement with an explicit port before any replacement that requests port zero. Startup and reload both use this order across local, mux, API, and identity listeners. A failure closes the replacements and restores the released sockets. On success the server publishes the table and closes removed peers' sessions immediately. |
 | Reload dispatch  | Each live session receives updated settings and a conditional drain request (see §21.2). No later stage can reject the reload.                                                                            |
 | Config swap      | The new config, TLS contexts and PSK table become the active ones, and the `listen` and `mux_listen` listeners take the new socket options. Every replacement socket is bound by now and the identity listeners are already armed, but no top-level replacement is armed and no new outbound session exists yet. The phase never yields the loop, so nothing is accepted or dialed until it completes, and every accept and connect path afterwards uses the new config. |
 | Listener commit  | Each prepared replacement is armed in place of its old socket, which is closed; a listener whose address was removed from the config is only stopped.                           |

@@ -224,6 +224,8 @@ struct identity_listener {
 	struct udp_listener *udp;
 	/* Peer identity expected in hellos — not owned. */
 	const char *peer_identity;
+	/* Position of this peer in the current configuration. */
+	size_t peer_index;
 	/* Non-owning routing pool for this identity; all entries non-NULL. */
 	struct tunnel **tunnels;
 	size_t num_tunnels;
@@ -239,6 +241,8 @@ struct identity_listener {
 struct server_tunnel {
 	struct tunnel *t;
 	struct identity_listener *pool;
+	/* Index in identity_tunnels, or SIZE_MAX for other tunnels. */
+	size_t identity_slot;
 };
 
 struct server {
@@ -444,6 +448,7 @@ struct psk_table {
 #else
 	size_t holds;
 #endif
+	struct hashtable *by_label;
 	size_t count;
 	struct psk_table_entry entries[];
 };

@@ -12,6 +12,7 @@
 #include "tunnel.h"
 
 #include "conf.h"
+#include "mux/handshake.h"
 #include "mux/mux.h"
 #include "mux/session.h"
 #if WITH_TLS
@@ -2540,6 +2541,7 @@ struct reload_arg {
 	bool update_forward_addr;
 	/* Owned; NULL is valid. */
 	char *forward_addr;
+	char *identity;
 	bool verify_identity;
 	const char *(*psk_identity_of)(void *ctx, const char *label);
 	/* Carries the dispatch's hold on the resolver; see tunnel_reload_opts. */
@@ -2619,6 +2621,9 @@ static void reload_apply(const struct reload_arg *arg)
 	/* Read at the next hello, so this takes effect on the session's next
 	 * handshake rather than mid-session. */
 	t->verify_identity = arg->verify_identity;
+	if (!t->accepted) {
+		mux_handshake_set_next_identity(arg->ss, arg->identity);
+	}
 	tunnel_adopt_psk(
 		t, arg->psk_identity_of, arg->psk_ctx, arg->psk_ctx_release);
 #if WITH_TLS
@@ -2708,6 +2713,13 @@ void tunnel_reload(struct tunnel *t, const struct tunnel_reload_opts *opts)
 			goto fail;
 		}
 	}
+	if (!t->accepted && opts->identity != NULL) {
+		arg->identity = strdup(opts->identity);
+		if (arg->identity == NULL) {
+			LOGOOM();
+			goto fail;
+		}
+	}
 	tunnel_psk_update_begin(t);
 #if WITH_THREADS
 	if (!tunnel_post(t, (struct task){ reload_task, arg })) {
@@ -2725,6 +2737,7 @@ fail:
 	release_psk_ctx(arg->psk_ctx, arg->psk_ctx_release);
 	free(arg->connect_addr);
 	free(arg->forward_addr);
+	free(arg->identity);
 #if WITH_TLS
 	tls_ctx_free(arg->tlsctx);
 #endif

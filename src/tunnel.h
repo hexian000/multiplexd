@@ -372,6 +372,8 @@ struct tunnel_reload_opts {
 	 * (NULL clears the target). */
 	bool update_forward_addr;
 	const char *forward_addr;
+	/* Claim for the next fresh outbound session, NULL to omit it. */
+	const char *identity;
 	/* New identity.verify setting; read at the next hello, so it takes
 	 * effect on the session's next handshake (resume or reconnect) rather
 	 * than mid-session. */

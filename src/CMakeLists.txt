@@ -351,11 +351,12 @@ target_compile_definitions(server_test PRIVATE
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_property(TARGET server_test PROPERTY INTERPROCEDURAL_OPTIMIZATION OFF)
     target_link_options(server_test PRIVATE "-Wl,--wrap=realloc,--wrap=server_stats,--wrap=tunnel_stats,--wrap=strdup,--wrap=tls_psk_label")
+    target_link_options(server_test PRIVATE "-Wl,--wrap=strcmp,--wrap=table_next,--wrap=bind")
     target_compile_definitions(server_test PRIVATE SERVER_TEST_WRAP_SYMBOLS=1)
 endif()
 
-# White-box lifetime observations; the suite still drives real socket requests.
-# api_server_test.c includes api_server.c with a test-local free observer.
+# api_server_test.c includes api_server.c to observe allocations and parser
+# calls while driving real socket requests.
 add_src_test(api_server_test
     conf.c conf.h conf_schema.gen.c conf_schema.gen.h
     conf_presence.gen.c conf_presence.gen.h

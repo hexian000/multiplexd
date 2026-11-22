@@ -27,6 +27,12 @@
 
 #include <ev.h>
 
+#ifdef __has_include
+#if __has_include(<sanitizer/asan_interface.h>)
+#include <sanitizer/asan_interface.h>
+#endif
+#endif /* __has_include */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -54,6 +60,76 @@
 static atomic_uintptr_t fail_realloc_ptr;
 static const struct server *fail_stats_server;
 static bool fail_peer_strdup;
+#if WITH_TLS
+/* Ignore unrelated comparisons inside statically linked TLS libraries. */
+static _Thread_local size_t *psk_comparisons;
+#endif
+/* Let a port-zero bind choose a particular port if it is still available. */
+static _Thread_local in_port_t preferred_ephemeral_port;
+int test_real_bind(int fd, const struct sockaddr *sa, socklen_t len) __asm__(
+	"__real_bind");
+int test_wrap_bind(int fd, const struct sockaddr *sa, socklen_t len) __asm__(
+	"__wrap_bind");
+
+int test_wrap_bind(int fd, const struct sockaddr *sa, socklen_t len)
+{
+	if (preferred_ephemeral_port != 0 && sa->sa_family == AF_INET &&
+	    len == sizeof(struct sockaddr_in)) {
+		struct sockaddr_in addr;
+		memcpy(&addr, sa, sizeof(addr));
+		if (addr.sin_port == 0) {
+			addr.sin_port = preferred_ephemeral_port;
+			if (test_real_bind(
+				    fd, (const struct sockaddr *)&addr,
+				    sizeof(addr)) == 0) {
+				return 0;
+			}
+		}
+	}
+	return test_real_bind(fd, sa, len);
+}
+
+static _Thread_local size_t *reload_peer_mismatches;
+int test_real_strcmp(const char *a, const char *b) __asm__("__real_strcmp");
+int test_wrap_strcmp(const char *a, const char *b) __asm__("__wrap_strcmp");
+
+int test_wrap_strcmp(const char *a, const char *b)
+{
+	const int order = test_real_strcmp(a, b);
+	if (reload_peer_mismatches != NULL && order != 0 &&
+	    strncmp(a, "peer", 4) == 0 && strncmp(b, "peer", 4) == 0) {
+		(*reload_peer_mismatches)++;
+	}
+#if WITH_TLS
+	if (psk_comparisons != NULL && strlen(a) == TLS_PSK_LABEL_MAX &&
+	    strspn(a, "0123456789abcdef") == TLS_PSK_LABEL_MAX &&
+	    strlen(b) == TLS_PSK_LABEL_MAX) {
+		(*psk_comparisons)++;
+	}
+#endif
+	return order;
+}
+
+static _Thread_local const struct hashtable *watched_identity_table;
+static _Thread_local size_t identity_sweeps;
+bool test_real_table_next(
+	const struct hashtable *table, size_t *iter, const void **key,
+	void **element) __asm__("__real_table_next");
+bool test_wrap_table_next(
+	const struct hashtable *table, size_t *iter, const void **key,
+	void **element) __asm__("__wrap_table_next");
+
+bool test_wrap_table_next(
+	const struct hashtable *table, size_t *iter, const void **key,
+	void **element)
+{
+	if (watched_identity_table != NULL && table == watched_identity_table &&
+	    *iter == 0) {
+		identity_sweeps++;
+	}
+	return test_real_table_next(table, iter, key, element);
+}
+
 #if WITH_TLS
 static bool fail_psk_label;
 bool test_real_tls_psk_label(
@@ -608,9 +684,9 @@ static int bind_listen_localhost(void)
 	return bind_listen_localhost_port(0);
 }
 
-static int bind_udp_localhost(const int port)
+static int bind_localhost(const int type, const int port)
 {
-	const int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	const int fd = socket(AF_INET, type, 0);
 	if (fd < 0) {
 		return -1;
 	}
@@ -651,7 +727,8 @@ static int bind_listen_tcp_udp(const int first_port, int *udp_fd)
 			return -1;
 		}
 		const int port = listener_fd_port(fd);
-		const int udp = port > 0 ? bind_udp_localhost(port) : -1;
+		const int udp =
+			port > 0 ? bind_localhost(SOCK_DGRAM, port) : -1;
 		if (udp >= 0) {
 			*udp_fd = udp;
 			return fd;
@@ -1210,7 +1287,7 @@ static void udp_echo_cb(struct ev_loop *loop, ev_io *w, const int revents)
 /* Bind a UDP echo on 127.0.0.1:port, watched by w on loop. */
 static int udp_echo_start(ev_io *w, struct ev_loop *loop, const int port)
 {
-	const int fd = bind_udp_localhost(port);
+	const int fd = bind_localhost(SOCK_DGRAM, port);
 	if (fd < 0) {
 		return -1;
 	}
@@ -1948,6 +2025,12 @@ T_DECLARE_CASE(test_server_offline_passive_identity_with_idle_timeout)
 	struct tunnel *const dialed = ol_make_tunnel(&srv);
 	T_CHECK(dialed != NULL);
 	struct tunnel *members[] = { dialed };
+	struct server_tunnel owner = { .t = dialed, .identity_slot = 2 };
+	void *owned = &owner;
+	srv.live_tunnels = table_new(&TABLE_OPTS_PTR);
+	T_CHECK(srv.live_tunnels != NULL);
+	srv.live_tunnels = table_set(srv.live_tunnels, dialed, &owned);
+	T_CHECK(owned == NULL);
 	struct identity_listener passive = { .peer_identity = "passive" };
 	struct identity_listener outbound = {
 		.peer_identity = "outbound",
@@ -1963,25 +2046,35 @@ T_DECLARE_CASE(test_server_offline_passive_identity_with_idle_timeout)
 		table_set(srv.identities, outbound.peer_identity, &slot);
 	T_CHECK(slot == NULL);
 	const size_t passive_only = server_offline_listeners(&srv, NULL, NULL);
-	char *destinations[] = { "127.0.0.1:1" };
+	_Alignas(8) struct tunnel *slots[] = { NULL, NULL, dialed };
+	char *destinations[] = { "127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3" };
 	conf->identity.mux_connect = destinations;
-	conf->identity.mux_connect_count = 1;
-	srv.identity_tunnels = members;
-	srv.num_identity_tunnels = 1;
+	conf->identity.mux_connect_count = ARRAY_SIZE(destinations);
+	srv.identity_tunnels = slots;
+	srv.num_identity_tunnels = ARRAY_SIZE(slots);
 	struct offline_capture cap = { 0 };
+	/* The indexed health check may read the dialed slot only. */
+#ifdef ASAN_POISON_MEMORY_REGION
+	ASAN_POISON_MEMORY_REGION(slots, 2 * sizeof(slots[0]));
+#endif
 	const size_t mixed =
 		server_offline_listeners(&srv, offline_capture_cb, &cap);
+#ifdef ASAN_UNPOISON_MEMORY_REGION
+	ASAN_UNPOISON_MEMORY_REGION(slots, 2 * sizeof(slots[0]));
+#endif
 	/* Removing the destination also removes the idle exemption. */
-	conf->identity.mux_connect_count = 0;
+	conf->identity.mux_connect_count = 1;
 	const size_t removed = server_offline_listeners(&srv, NULL, NULL);
 	peers[0].listen = NULL;
 	peers[1].listen = NULL;
 	const size_t routing_only = server_offline_listeners(&srv, NULL, NULL);
 	conf->identity.mux_connect = NULL;
+	conf->identity.mux_connect_count = 0;
 	conf->identity.peers = NULL;
 	conf->identity.peers_count = 0;
 	tunnel_close(dialed);
 	table_free(srv.identities);
+	table_free(srv.live_tunnels);
 	ev_loop_destroy(loop);
 	conf_free(conf);
 	T_EXPECT_EQ(passive_only, (size_t)2);
@@ -4038,9 +4131,7 @@ identity_listener_port(const struct server *restrict s, const char *id)
 }
 
 /* Replace peer i's listen address in conf with 127.0.0.1:port (port 0 picks an
- * ephemeral one). False on OOM. The cases below only ever name a port srv_a
- * already listens on: one picked free and released up front could be taken by
- * any ephemeral bind, the server's own included, before srv_a binds it. */
+ * ephemeral one). False on OOM. */
 static bool set_identity_peer_port(
 	struct config *restrict conf, const size_t i, const int port)
 {
@@ -4053,6 +4144,38 @@ static bool set_identity_peer_port(
 	free(conf->identity.peers[i].listen);
 	conf->identity.peers[i].listen = listen;
 	return true;
+}
+
+T_DECLARE_CASE(test_server_start_reserves_explicit_listener_ports)
+{
+	struct test_fixture fx = { .loop = ev_loop_new(EVFLAG_AUTO) };
+	fx.conf_a = make_identity_peers_config(2);
+	if (fx.loop == NULL || fx.conf_a == NULL) {
+		FIXTURE_FATAL(&fx, "building startup fixture failed");
+	}
+	const int reserved = bind_listen_localhost();
+	if (reserved < 0) {
+		FIXTURE_FATAL(&fx, "reserving a port failed");
+	}
+	const int port = listener_fd_port(reserved);
+	if (port <= 0 || !set_identity_peer_port(fx.conf_a, 1, port)) {
+		socket_close(reserved);
+		FIXTURE_FATAL(&fx, "assigning peer2's port failed");
+	}
+	fx.srv_a = server_new(fx.loop, fx.conf_a);
+	socket_close(reserved);
+#ifdef SERVER_TEST_WRAP_SYMBOLS
+	preferred_ephemeral_port = htons((uint16_t)port);
+#endif
+	const bool started = fx.srv_a != NULL && server_start(fx.srv_a);
+#ifdef SERVER_TEST_WRAP_SYMBOLS
+	preferred_ephemeral_port = 0;
+#endif
+	const int bound =
+		started ? identity_listener_port(fx.srv_a, "peer2") : -1;
+	fixture_teardown(&fx);
+	T_EXPECT(started);
+	T_EXPECT_EQ(bound, port);
 }
 
 /* A blocking connect to 127.0.0.1:port that never runs the event loop, so the
@@ -4129,7 +4252,11 @@ T_DECLARE_CASE(test_server_reload_keeps_unchanged_identity_listener)
 	/* peer1 unchanged, peer2 and peer3 trade ports on fixed addresses, peer4
 	 * is new. */
 	struct config *const new_conf = make_identity_peers_config(4);
-	if (new_conf == NULL || !set_identity_peer_port(new_conf, 1, port3) ||
+	if (new_conf != NULL) {
+		new_conf->listen = strdup("127.0.0.1:0");
+	}
+	if (new_conf == NULL || new_conf->listen == NULL ||
+	    !set_identity_peer_port(new_conf, 1, port3) ||
 	    !set_identity_peer_port(new_conf, 2, port2)) {
 		if (new_conf != NULL) {
 			conf_free(new_conf);
@@ -4139,7 +4266,22 @@ T_DECLARE_CASE(test_server_reload_keeps_unchanged_identity_listener)
 		}
 		FIXTURE_FATAL(&fx, "building new_conf failed");
 	}
+	/* Both the new local listener and the first peer request ephemeral
+	 * ports. Neither may take the explicit port that peer2 needs. */
+	struct identity_peer temp = new_conf->identity.peers[0];
+	new_conf->identity.peers[0] = new_conf->identity.peers[3];
+	new_conf->identity.peers[3] = temp;
+#ifdef SERVER_TEST_WRAP_SYMBOLS
+	size_t mismatches = 0;
+	reload_peer_mismatches = &mismatches;
+	preferred_ephemeral_port = htons((uint16_t)port3);
+#endif
 	const bool applied = server_apply_config(fx.srv_a, new_conf);
+#ifdef SERVER_TEST_WRAP_SYMBOLS
+	preferred_ephemeral_port = 0;
+	reload_peer_mismatches = NULL;
+#endif
+	const int local_port = get_listener_port(&fx.srv_a->local_listener);
 	fx.conf_a = fx.srv_a->conf;
 
 	const int fd1_after = identity_listener_fd(fx.srv_a, "peer1");
@@ -4176,9 +4318,14 @@ T_DECLARE_CASE(test_server_reload_keeps_unchanged_identity_listener)
 	T_EXPECT_EQ(fd1_after, fd1_before);
 	T_EXPECT_EQ(port1_after, port1_before);
 	T_EXPECT(pending_open);
+#ifdef SERVER_TEST_WRAP_SYMBOLS
+	/* Bound unequal-name comparisons to one per new peer. */
+	T_EXPECT(mismatches <= 4);
+#endif
 	T_EXPECT_EQ(port2_after, port3);
 	T_EXPECT_EQ(port3_after, port2);
 	T_EXPECT(port4_after > 0);
+	T_EXPECT(local_port > 0);
 	T_EXPECT(repointed);
 }
 
@@ -4846,6 +4993,12 @@ static bool build_identity_dialer_conf(
 	return conf->identity.peers[0].id != NULL;
 }
 
+/* Tunnel indices start at one. Zero represents an empty slot. */
+static uint_least64_t slot_index(const struct tunnel *t)
+{
+	return t == NULL ? 0 : tunnel_index(t);
+}
+
 /* Regression: a config reload while an identity.mux_connect dial-out is
  * established must not spawn a duplicate. Establishment pools the dialed tunnel;
  * it previously also nulled the tunnel's identity_tunnels[] staging slot, and
@@ -4921,10 +5074,10 @@ T_DECLARE_CASE(test_server_reload_keeps_established_identity_mux_connect_tunnel)
 
 	/* The established dial-out must still be reachable through its staging
 	 * slot (the core of the fix); capture it for the post-reload compare. */
-	struct tunnel *const slot_after_established =
+	const uint_least64_t established =
 		fx.srv_b->num_identity_tunnels == 1 ?
-			fx.srv_b->identity_tunnels[0] :
-			NULL;
+			slot_index(fx.srv_b->identity_tunnels[0]) :
+			0;
 
 	/* Reload srv_b with an identical config. */
 	struct config *const new_conf = make_config(NULL, NULL, NULL, NULL);
@@ -4942,18 +5095,20 @@ T_DECLARE_CASE(test_server_reload_keeps_established_identity_mux_connect_tunnel)
 	/* No loop iteration has run since reload, so the slot/pool state is
 	 * exactly what server_reload_identity_tunnels left. */
 	const size_t slots_after_reload = fx.srv_b->num_identity_tunnels;
-	struct tunnel *const slot_after_reload =
-		slots_after_reload == 1 ? fx.srv_b->identity_tunnels[0] : NULL;
+	const uint_least64_t reloaded =
+		slots_after_reload == 1 ?
+			slot_index(fx.srv_b->identity_tunnels[0]) :
+			0;
 
 	fixture_teardown(&fx);
 
 	T_EXPECT(applied);
 	/* Establishment leaves the slot pointing at the live tunnel. */
-	T_EXPECT(slot_after_established != NULL);
+	T_EXPECT(established != 0);
 	/* Reload re-dials nothing: the slot still holds the same tunnel (before
 	 * the fix it held a freshly-dialed duplicate, or NULL). */
 	T_EXPECT_EQ(slots_after_reload, (size_t)1);
-	T_EXPECT(slot_after_reload == slot_after_established);
+	T_EXPECT_EQ(reloaded, established);
 }
 
 #if WITH_TLS
@@ -5017,11 +5172,25 @@ static int plaintext_reload_connected(void *ptr)
 		stats->num_session_connected > ctx->connected &&
 		stats->num_sessions > 0 && stats->num_session_halfopen == 0;
 	free(stats);
-	return reconnected && sessions_ready_wait_predicate(ctx->fx);
+	if (!reconnected || !sessions_ready_wait_predicate(ctx->fx)) {
+		return 0;
+	}
+	size_t cursor = 0;
+	void *elem;
+	while (table_next(
+		ctx->fx->srv_a->accepted_tunnels, &cursor, NULL, &elem)) {
+		char identity[MUX_MAX_CLAIM_LEN + 1];
+		if (tunnel_peer_identity_copy(
+			    elem, identity, sizeof(identity)) &&
+		    strcmp(identity, "new-client") == 0) {
+			return 1;
+		}
+	}
+	return 0;
 }
 
-/* A retained dial-out must reconnect in plaintext when the reload removes
- * TLS, rather than retaining the old context after the drain. */
+/* A retained dial-out adopts the new transport mode and announces the new
+ * local identity after the reload drains its TLS session. */
 T_DECLARE_CASE(test_server_reload_tls_to_plaintext_reconnects_retained_tunnel)
 {
 	struct test_fixture fx = {
@@ -5064,7 +5233,11 @@ T_DECLARE_CASE(test_server_reload_tls_to_plaintext_reconnects_retained_tunnel)
 	free(before);
 	struct config *plain_a = make_config("127.0.0.1:0", NULL, NULL, NULL);
 	struct config *plain_b = make_config(NULL, address, NULL, NULL);
-	if (plain_a == NULL || plain_b == NULL) {
+	if (plain_b != NULL) {
+		plain_b->identity.claim = strdup("new-client");
+	}
+	if (plain_a == NULL || plain_b == NULL ||
+	    plain_b->identity.claim == NULL) {
 		conf_free(plain_a);
 		conf_free(plain_b);
 		FIXTURE_FATAL(&fx, "plaintext config setup failed");
@@ -5557,6 +5730,7 @@ struct resume_peer_wait_ctx {
 	struct mux_session *peer;
 	struct tunnel *accepted;
 	const struct server *server;
+	bool wait_for_resume;
 };
 
 static int resume_peer_suspended_predicate(void *data)
@@ -5572,15 +5746,26 @@ static int resume_peer_suspended_predicate(void *data)
 static int resume_peer_completed_predicate(void *data)
 {
 	const struct resume_peer_wait_ctx *const ctx = data;
-	return mux_state(ctx->peer) == MUX_STATE_ESTABLISHED &&
-			       table_size(ctx->server->accepted_tunnels) == 1 ?
-		       1 :
-		       0;
+	if (mux_state(ctx->peer) != MUX_STATE_ESTABLISHED ||
+	    table_size(ctx->server->accepted_tunnels) != 1) {
+		return 0;
+	}
+	if (ctx->wait_for_resume) {
+		const struct server_evlog *const log = &ctx->server->evlog;
+		for (size_t i = 0; i < log->len; i++) {
+			if (strstr(log->entries[i].message,
+				   "session resumed") != NULL) {
+				return 1;
+			}
+		}
+		return 0;
+	}
+	return 1;
 }
 
 /* The unbound peer may change its non-NULL hello claim on successful resume.
  * Drive a real resume, then check both routing pools and unique stats entries. */
-T_DECLARE_CASE(test_server_resume_reconciles_changed_identity)
+T_DECLARE_SUBCASE(check_resume_identity, const char *resumed_claim)
 {
 	struct test_fixture fx = {
 		.loop = ev_loop_new(EVFLAG_AUTO),
@@ -5687,7 +5872,7 @@ T_DECLARE_CASE(test_server_resume_reconciles_changed_identity)
 	suspended_usage = server_capacity_used(fx.srv_a);
 	/* This client session runs on the test loop, so its hello claim can be
 	 * changed without racing a tunnel worker. Its session ID is preserved. */
-	char *const claim = strdup("bob");
+	char *const claim = strdup(resumed_claim);
 	if (claim == NULL) {
 		T_FAIL();
 		goto cleanup;
@@ -5700,13 +5885,21 @@ T_DECLARE_CASE(test_server_resume_reconciles_changed_identity)
 		goto cleanup;
 	}
 	mux_attach_fd(peer, fd);
-	suspended.server = fx.srv_a;
+	suspended.wait_for_resume = true;
+#ifdef SERVER_TEST_WRAP_SYMBOLS
+	identity_sweeps = 0;
+	watched_identity_table = fx.srv_a->identities;
+#endif
 	resumed = wait_until(
 			  &fx, (double)SESSION_WAIT_TIMEOUT_MS / 1000.0,
 			  resume_peer_completed_predicate, &suspended) == 0;
+#ifdef SERVER_TEST_WRAP_SYMBOLS
+	watched_identity_table = NULL;
+#endif
 	alice_count = identity_pool_size(fx.srv_a, "alice");
 	bob_count = identity_pool_size(fx.srv_a, "bob");
-	struct server_stats *const stats = server_stats(fx.srv_a, false);
+	struct server_stats *const stats =
+		server_stats(fx.srv_a, TUNNEL_LATENCY_NONE);
 	if (stats != NULL) {
 		stats_count = stats->num_tunnels;
 		if (stats_count > 0) {
@@ -5723,11 +5916,29 @@ cleanup:
 	T_EXPECT_EQ(suspended_usage, (size_t)1);
 	T_EXPECT_EQ(resumed_usage, (size_t)1);
 	T_EXPECT(resumed);
-	T_EXPECT_EQ(alice_count, (size_t)0);
-	T_EXPECT_EQ(bob_count, (size_t)1);
+	T_EXPECT_EQ(alice_count, (size_t)(strcmp(resumed_claim, "alice") == 0));
+	T_EXPECT_EQ(bob_count, (size_t)(strcmp(resumed_claim, "bob") == 0));
 	T_EXPECT_EQ(stats_count, (size_t)1);
 	T_EXPECT(initial_index != 0);
 	T_EXPECT_EQ(resumed_index, initial_index);
+#ifdef SERVER_TEST_WRAP_SYMBOLS
+	if (strcmp(resumed_claim, "alice") == 0) {
+		/* Closing the temporary accepted tunnel may walk the pools
+		 * twice to drop its membership and UDP routes. The resumed
+		 * tunnel already belongs to alice and needs no third walk. */
+		T_EXPECT(identity_sweeps <= 2);
+	}
+#endif
+}
+
+T_DECLARE_CASE(test_server_resume_reconciles_changed_identity)
+{
+	T_CALL_SUBCASE(check_resume_identity, "bob");
+}
+
+T_DECLARE_CASE(test_server_resume_keeps_same_identity)
+{
+	T_CALL_SUBCASE(check_resume_identity, "alice");
 }
 
 /* Regression: once an identity.mux_connect slot is freed -- e.g. a draining
@@ -5810,17 +6021,18 @@ T_DECLARE_CASE(test_server_maintenance_redials_emptied_identity_slot)
 
 	/* Free the slot (the tunnel stays alive in the "node-a" pool, so nothing
 	 * leaks), then drive one maintenance tick synchronously. */
-	struct tunnel *const orphan = fx.srv_b->identity_tunnels[0];
+	const uint_least64_t orphan = slot_index(fx.srv_b->identity_tunnels[0]);
 	fx.srv_b->identity_tunnels[0] = NULL;
 	ev_invoke(fx.loop, &fx.srv_b->w_maintenance, EV_TIMER);
-	struct tunnel *const redialed = fx.srv_b->identity_tunnels[0];
+	const uint_least64_t redialed =
+		slot_index(fx.srv_b->identity_tunnels[0]);
 
 	fixture_teardown(&fx);
 
 	/* The freed slot was re-dialed with a fresh tunnel on the maintenance
 	 * tick, not left empty until a later reload. */
-	T_EXPECT(orphan != NULL);
-	T_EXPECT(redialed != NULL);
+	T_EXPECT(orphan != 0);
+	T_EXPECT(redialed != 0);
 	T_EXPECT(redialed != orphan);
 }
 
@@ -5919,37 +6131,28 @@ T_DECLARE_CASE(test_server_maintenance_keeps_idle_on_demand_identity_tunnel)
 	};
 
 	/* A bound socket that never listens: every dial to it is refused. */
-	const int refuse_fd = socket(AF_INET, SOCK_STREAM, 0);
+	const int refuse_fd = bind_localhost(SOCK_STREAM, 0);
 	if (refuse_fd < 0) {
-		FIXTURE_FATAL(&fx, "socket failed");
-	}
-	struct sockaddr_in refuse_sa = {
-		.sin_family = AF_INET,
-		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
-	};
-	socklen_t refuse_len = sizeof(refuse_sa);
-	if (bind(refuse_fd, (struct sockaddr *)&refuse_sa, sizeof(refuse_sa)) !=
-		    0 ||
-	    getsockname(refuse_fd, (struct sockaddr *)&refuse_sa, &refuse_len) !=
-		    0) {
-		(void)close(refuse_fd);
 		FIXTURE_FATAL(&fx, "bind failed");
 	}
+	const int port = listener_fd_port(refuse_fd);
+	if (port < 0) {
+		socket_close(refuse_fd);
+		FIXTURE_FATAL(&fx, "getsockname failed");
+	}
 	char mux_connect[64];
-	(void)snprintf(
-		mux_connect, sizeof(mux_connect), "127.0.0.1:%d",
-		(int)ntohs(refuse_sa.sin_port));
+	(void)snprintf(mux_connect, sizeof(mux_connect), "127.0.0.1:%d", port);
 
 	fx.conf_b = make_config(NULL, NULL, NULL, NULL);
 	if (fx.conf_b == NULL ||
 	    !build_identity_dialer_conf(fx.conf_b, mux_connect)) {
-		(void)close(refuse_fd);
+		socket_close(refuse_fd);
 		FIXTURE_FATAL(&fx, "building conf_b failed");
 	}
 	fx.conf_b->mux.idle_timeout = 60;
 	fx.srv_b = server_new(fx.loop, fx.conf_b);
 	if (fx.srv_b == NULL || !server_start(fx.srv_b)) {
-		(void)close(refuse_fd);
+		socket_close(refuse_fd);
 		FIXTURE_FATAL(&fx, "srv_b start failed");
 	}
 
@@ -5958,20 +6161,20 @@ T_DECLARE_CASE(test_server_maintenance_keeps_idle_on_demand_identity_tunnel)
 		wait_until(
 			&fx, (double)SESSION_WAIT_TIMEOUT_MS / 1000.0,
 			slot_closed_predicate, &wait_ctx) == 0;
-	const struct tunnel *const before = fx.srv_b->identity_tunnels[0];
+	const uint_least64_t before = slot_index(fx.srv_b->identity_tunnels[0]);
 	const uint_least64_t index_before = fx.srv_b->next_tunnel_index;
 	ev_invoke(fx.loop, &fx.srv_b->w_maintenance, EV_TIMER);
-	const struct tunnel *const after = fx.srv_b->identity_tunnels[0];
+	const uint_least64_t after = slot_index(fx.srv_b->identity_tunnels[0]);
 	/* A replacement tunnel takes a fresh index even if the allocator hands
 	 * it the old tunnel's address. */
 	const uint_least64_t index_after = fx.srv_b->next_tunnel_index;
 
 	fixture_teardown(&fx);
-	(void)close(refuse_fd);
+	socket_close(refuse_fd);
 
 	T_EXPECT(closed);
-	T_EXPECT(before != NULL);
-	T_EXPECT(after == before);
+	T_EXPECT(before != 0);
+	T_EXPECT_EQ(after, before);
 	T_EXPECT_EQ(index_after, index_before);
 }
 
@@ -7146,18 +7349,6 @@ static void dialer_server_free(struct server *restrict srv)
 	conf_free(conf);
 }
 
-/* A loopback port that refuses connections: bound, then released again. */
-static int refused_port(void)
-{
-	const int fd = bind_listen_localhost();
-	if (fd < 0) {
-		return -1;
-	}
-	const int port = listener_fd_port(fd);
-	socket_close(fd);
-	return port;
-}
-
 /* Predicate: srv's dial-out is resting in CLOSED after a failed redial.  The
  * counter moves where a redial is made, so a nonzero count with the session
  * CLOSED means that redial has failed too, putting the next attempt on the
@@ -7196,7 +7387,8 @@ static const char *dialer_shutdown_failure(
 		return "ev_loop_new failed";
 	}
 	const char *failure = NULL;
-	const int port = refused_port();
+	const int refuse_fd = bind_localhost(SOCK_STREAM, 0);
+	const int port = refuse_fd < 0 ? -1 : listener_fd_port(refuse_fd);
 	struct server *const srv =
 		port < 0 ? NULL :
 			   dialer_server_start(fx.loop, port, idle_timeout);
@@ -7230,6 +7422,9 @@ static const char *dialer_shutdown_failure(
 
 cleanup:
 	dialer_server_free(srv);
+	if (refuse_fd >= 0) {
+		socket_close(refuse_fd);
+	}
 	ev_loop_destroy(fx.loop);
 	return failure;
 }
@@ -7376,14 +7571,14 @@ static struct config *dialer_reload_config(const int port)
 
 struct mux_tunnel_changed_ctx {
 	const struct server *srv;
-	const struct tunnel *old;
+	uint_least64_t old_index;
 };
 
 /* Predicate: srv's mux_connect slot no longer holds the given tunnel. */
 static int mux_tunnel_changed_predicate(void *ptr)
 {
 	const struct mux_tunnel_changed_ctx *const restrict ctx = ptr;
-	return ctx->srv->mux_tunnel != ctx->old ? 1 : 0;
+	return slot_index(ctx->srv->mux_tunnel) != ctx->old_index;
 }
 
 /* A reload that removes mux_connect retires the dial-out, which keeps its slot
@@ -7428,7 +7623,11 @@ T_DECLARE_CASE(test_server_maintenance_redials_mux_connect_readded_while_retired
 		T_LOG("accept failed");
 		goto cleanup;
 	}
-	const struct tunnel *const old = srv->mux_tunnel;
+	const uint_least64_t old_index = slot_index(srv->mux_tunnel);
+	if (old_index == 0) {
+		T_LOG("dialer tunnel missing");
+		goto cleanup;
+	}
 
 	/* Its dial is still live, so the retired tunnel keeps the slot. */
 	struct config *conf = dialer_reload_config(-1);
@@ -7436,18 +7635,19 @@ T_DECLARE_CASE(test_server_maintenance_redials_mux_connect_readded_while_retired
 		T_LOG("reload removing mux_connect failed");
 		goto cleanup;
 	}
-	removed_kept = srv->mux_tunnel == old;
+	removed_kept = slot_index(srv->mux_tunnel) == old_index;
 	conf = dialer_reload_config(port);
 	if (conf == NULL || !server_apply_config(srv, conf)) {
 		T_LOG("reload re-adding mux_connect failed");
 		goto cleanup;
 	}
-	readded_kept = srv->mux_tunnel == old;
+	readded_kept = slot_index(srv->mux_tunnel) == old_index;
 
 	/* The peer drops the stalled dial, and the retired tunnel closes. */
 	socket_close(conn_fd);
 	conn_fd = -1;
-	struct mux_tunnel_changed_ctx wait_ctx = { .srv = srv, .old = old };
+	struct mux_tunnel_changed_ctx wait_ctx = { .srv = srv,
+						   .old_index = old_index };
 	freed = wait_until(
 			&fx, (double)SESSION_WAIT_TIMEOUT_MS / 1000.0,
 			mux_tunnel_changed_predicate, &wait_ctx) == 0;
@@ -7592,7 +7792,8 @@ T_DECLARE_CASE(test_server_stop_leaves_maintenance_disarmed)
 	}
 	bool queued = false;
 	bool armed_after_stop = true;
-	const int port = refused_port();
+	const int refuse_fd = bind_localhost(SOCK_STREAM, 0);
+	const int port = refuse_fd < 0 ? -1 : listener_fd_port(refuse_fd);
 	struct server *srv =
 		port < 0 ? NULL : dialer_server_start(fx.loop, port, 0);
 	if (srv == NULL) {
@@ -7639,6 +7840,9 @@ T_DECLARE_CASE(test_server_stop_leaves_maintenance_disarmed)
 
 cleanup:
 	dialer_server_free(srv);
+	if (refuse_fd >= 0) {
+		socket_close(refuse_fd);
+	}
 	ev_loop_destroy(fx.loop);
 
 	T_EXPECT(queued);
@@ -8370,6 +8574,216 @@ log_capture_write(void *ud, const unsigned char *buf, const size_t len)
 	cap->buf[cap->len] = '\0';
 }
 
+#if WITH_TLS
+#ifdef SERVER_TEST_WRAP_SYMBOLS
+T_DECLARE_CASE(test_server_psk_label_index_comparisons)
+{
+	enum { count = 64 };
+	struct psk_entry entries[count];
+	char keys[count][TLS_PSK_MIN_LEN * 2 + 1];
+	char owners[count][8];
+	for (unsigned int i = 0; i < count; i++) {
+		(void)snprintf(
+			keys[i], sizeof(keys[i]), "%0*x",
+			(int)sizeof(keys[i]) - 1, i);
+		(void)snprintf(owners[i], sizeof(owners[i]), "peer%u", i);
+		entries[i] = (struct psk_entry){
+			.id = owners[i],
+			.id_len = strlen(owners[i]),
+			.hex = keys[i],
+		};
+	}
+	const struct config conf = { .tls_psk = entries,
+				     .tls_psk_count = count };
+	size_t build_comparisons = 0;
+	psk_comparisons = &build_comparisons;
+	struct psk_table *const t = server_psk_table_new(&conf);
+	psk_comparisons = NULL;
+	T_CHECK(t != NULL);
+	size_t lookup_comparisons = 0;
+	bool matched = true;
+	for (size_t i = 0; i < count; i++) {
+		psk_comparisons = &lookup_comparisons;
+		const char *const owner =
+			server_psk_identity_of(t, t->entries[i].label);
+		psk_comparisons = NULL;
+		if (owner == NULL || strcmp(owner, owners[i]) != 0) {
+			matched = false;
+		}
+	}
+	server_psk_table_free(t);
+	T_EXPECT(matched);
+	/* A scan takes about count / 2 comparisons per key in either phase. */
+	T_EXPECT(build_comparisons < (size_t)count * 8);
+	T_EXPECT(lookup_comparisons < (size_t)count * 8);
+}
+#endif /* SERVER_TEST_WRAP_SYMBOLS */
+
+T_DECLARE_CASE(test_server_psk_label_conflict_escapes_identities)
+{
+	char alice[] = "alice\r\x1b";
+	char bob[] = "bob\n\\";
+	char hex[] = RELOAD_PSK_HEX_A;
+	struct psk_entry entries[] = {
+		{ .id = alice, .id_len = sizeof(alice) - 1, .hex = hex },
+		{ .id = bob, .id_len = sizeof(bob) - 1, .hex = hex },
+	};
+	const struct config conf = {
+		.tls_psk = entries,
+		.tls_psk_count = ARRAY_SIZE(entries),
+	};
+	struct log_capture cap = { 0 };
+	slog_setoutput(SLOG_OUTPUT_WRITER, log_capture_write, &cap);
+	slog_setlevel(LOG_LEVEL_ERROR);
+	struct psk_table *const table = server_psk_table_new(&conf);
+	slog_setlevel(LOG_LEVEL_SILENCE);
+	slog_setoutput(SLOG_OUTPUT_DISCARD);
+	const bool rejected = table == NULL;
+	server_psk_table_free(table);
+	T_EXPECT(rejected);
+	T_EXPECT(!cap.overflow);
+	T_EXPECT(
+		strstr(cap.buf,
+		       "tls.psk.bob\\n\\\\: identity label conflicts with tls.psk.alice\\r\\x1b") !=
+		NULL);
+	T_EXPECT(strstr(cap.buf, hex) == NULL);
+	T_EXPECT(strchr(cap.buf, '\r') == NULL);
+	T_EXPECT(strchr(cap.buf, '\x1b') == NULL);
+	const char *const newline = strchr(cap.buf, '\n');
+	T_EXPECT(newline != NULL && newline[1] == '\0');
+}
+
+static struct config *
+make_psk_pair_config(const char *const first, const char *const second)
+{
+	struct config *const conf = make_psk_config("127.0.0.1:0", NULL, first);
+	if (conf == NULL) {
+		return NULL;
+	}
+	struct psk_entry *const entries =
+		realloc(conf->tls_psk, 2 * sizeof(*entries));
+	if (entries == NULL) {
+		conf_free(conf);
+		return NULL;
+	}
+	conf->tls_psk = entries;
+	conf->tls_psk_cap = 2;
+	conf->tls_psk_count = 2;
+	entries[1] = (struct psk_entry){
+		.id = strdup("other-peer"),
+		.id_len = sizeof("other-peer") - 1,
+		.hex = strdup(second),
+	};
+	if (entries[1].id == NULL || entries[1].hex == NULL) {
+		conf_free(conf);
+		return NULL;
+	}
+	return conf;
+}
+
+/* Exercise the shared validator at both public construction boundaries. */
+T_DECLARE_CASE(test_server_psk_conflicts_reject_startup_and_reload)
+{
+	char path[] = SERVER_TEST_TMPDIR "/psk_conflict_XXXXXX";
+	const int fd = mkstemp(path);
+	T_CHECK(fd >= 0);
+	const char key[] = "abcdef0123456789abcdef0123456789"
+			   "abcdef0123456789abcdef0123456789";
+	const bool written =
+		write(fd, key, sizeof(key) - 1) == (ssize_t)(sizeof(key) - 1);
+	(void)close(fd);
+	if (!written) {
+		(void)unlink(path);
+		T_FATAL("failed to write PSK fixture");
+	}
+	char reference[sizeof(path) + 1];
+	(void)snprintf(reference, sizeof(reference), "@%s", path);
+	const char *const keys[][2] = {
+		{ key, key },
+		{ key, "ABCDEF0123456789ABCDEF0123456789"
+		       "ABCDEF0123456789ABCDEF0123456789" },
+		{ key, reference },
+		{ reference, reference },
+	};
+	struct ev_loop *const loop = ev_loop_new(EVFLAG_AUTO);
+	if (loop == NULL) {
+		(void)unlink(path);
+		T_FATAL("failed to create event loop");
+	}
+	bool setup_ok = true;
+	bool startup_rejected = true;
+	bool reload_rejected = true;
+	bool preserved = true;
+	bool owners_ok = true;
+	for (size_t i = 0; i < ARRAY_SIZE(keys); i++) {
+		struct config *const conf =
+			make_psk_pair_config(keys[i][0], keys[i][1]);
+		if (conf == NULL) {
+			setup_ok = false;
+			continue;
+		}
+		const bool loaded = conf_inline_pem(conf, NULL);
+		setup_ok = setup_ok && loaded;
+		struct server *const invalid =
+			loaded ? server_new(loop, conf) : NULL;
+		startup_rejected = startup_rejected && invalid == NULL;
+		server_free(invalid);
+		conf_free(conf);
+
+		struct config *const original = make_psk_pair_config(
+			RELOAD_PSK_HEX_A, RELOAD_PSK_HEX_B);
+		if (original == NULL) {
+			setup_ok = false;
+			continue;
+		}
+		struct server *const srv = server_new(loop, original);
+		if (srv == NULL) {
+			setup_ok = false;
+			conf_free(original);
+			continue;
+		}
+		struct psk_table *const old_psk = srv->psk;
+		struct tls_context *const old_tlsctx = srv->server_tlsctx;
+		struct config *const replacement =
+			make_psk_pair_config(keys[i][0], keys[i][1]);
+		if (replacement != NULL) {
+			const bool applied =
+				server_apply_config(srv, replacement);
+			reload_rejected = reload_rejected && !applied;
+			if (applied) {
+				preserved = false;
+			} else {
+				preserved = preserved &&
+					    srv->conf == original &&
+					    srv->psk == old_psk &&
+					    srv->server_tlsctx == old_tlsctx;
+			}
+			owners_ok = owners_ok &&
+				    strcmp(server_psk_identity_of(
+						   srv->psk,
+						   srv->psk->entries[0].label),
+					   RELOAD_PSK_ID) == 0 &&
+				    strcmp(server_psk_identity_of(
+						   srv->psk,
+						   srv->psk->entries[1].label),
+					   "other-peer") == 0;
+		} else {
+			setup_ok = false;
+		}
+		struct config *const final_conf = srv->conf;
+		server_free(srv);
+		conf_free(final_conf);
+	}
+	ev_loop_destroy(loop);
+	(void)unlink(path);
+	T_EXPECT(setup_ok);
+	T_EXPECT(startup_rejected);
+	T_EXPECT(reload_rejected);
+	T_EXPECT(preserved);
+	T_EXPECT(owners_ok);
+}
+#endif /* WITH_TLS */
+
 T_DECLARE_CASE(test_server_psk_label_failure_escapes_identity)
 {
 #if WITH_TLS && defined(SERVER_TEST_WRAP_SYMBOLS)
@@ -8731,6 +9145,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_server_reload_api_listener_keeps_dedicated_socket_opts),
 	T_CASE(test_server_reload_removes_identity_peer_closes_tunnel),
 	T_CASE(test_server_reload_retains_identity_peer),
+	T_CASE(test_server_start_reserves_explicit_listener_ports),
 	T_CASE(test_server_reload_keeps_unchanged_identity_listener),
 	T_CASE(test_server_reload_restores_identity_listeners_on_bind_failure),
 	T_CASE(test_server_reload_restores_traded_identity_listeners),
@@ -8774,6 +9189,7 @@ static const struct testing_suite suite[] = {
 #endif
 	T_CASE(test_server_identity_pool_single_membership_across_reclaim),
 	T_CASE(test_server_resume_reconciles_changed_identity),
+	T_CASE(test_server_resume_keeps_same_identity),
 	T_CASE(test_server_identity_listener_forwards_over_pool),
 	T_CASE(test_server_identity_listener_empty_pool_closes_conn),
 	T_CASE(test_server_identity_listener_skips_non_established_tunnel),
@@ -8782,8 +9198,13 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_server_escapes_peer_identity_in_output),
 	T_CASE(test_server_psk_label_failure_escapes_identity),
 #if WITH_TLS
-	T_CASE(test_server_tls_readahead_only_under_socket_offload),
+#ifdef SERVER_TEST_WRAP_SYMBOLS
+	T_CASE(test_server_psk_label_index_comparisons),
 #endif
+	T_CASE(test_server_psk_label_conflict_escapes_identities),
+	T_CASE(test_server_psk_conflicts_reject_startup_and_reload),
+	T_CASE(test_server_tls_readahead_only_under_socket_offload),
+#endif /* WITH_TLS */
 	T_SUITE_END,
 };
 
