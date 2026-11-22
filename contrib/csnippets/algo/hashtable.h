@@ -66,7 +66,10 @@ extern const struct table_opts TABLE_OPTS_BYTES;
 /** @brief String opts: key is const char *, luahash + strcmp. */
 extern const struct table_opts TABLE_OPTS_STR;
 
-/** @brief Pointer opts: key is a pointer value, hashed by value + pointer equality. */
+/**
+ * @brief Pointer opts: compare object pointers for equality.
+ * @details Requires equal pointers to convert to the same uintptr_t value.
+ */
 extern const struct table_opts TABLE_OPTS_PTR;
 
 /**

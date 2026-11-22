@@ -2203,6 +2203,9 @@ bool json_unmarshal_ex(
 				schema->set_present(obj, i, false);
 			}
 		}
+		if (options == NULL || options->error == NULL) {
+			return false;
+		}
 		if (count < 0) {
 			size_t position = 0;
 			if (!json_syntax_walk(

@@ -3,6 +3,7 @@
 
 #include "hashtable.h"
 
+#include "binary/serialize.h"
 #include "hash/cityhash.h"
 #include "hash/fnv1a.h"
 #include "hash/luahash.h"
@@ -157,8 +158,9 @@ static bool str_eq(const void *restrict a, const void *restrict b)
 
 static uint_fast32_t ptr_hash(const void *key, const uint_fast32_t seed)
 {
-	/* hash the pointer value itself */
-	return fnv1a_32((const void *)&key, sizeof(key), seed);
+	unsigned char addr[8];
+	write_uint64_le(addr, (uintptr_t)key);
+	return fnv1a_32(addr, sizeof(addr), seed);
 }
 
 static bool ptr_eq(const void *restrict a, const void *restrict b)

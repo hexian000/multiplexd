@@ -496,9 +496,12 @@ struct json_schema {
 /** Unmarshal modifies input once and borrows its strings/fragments. Keep the
  * input alive until the object is freed. Default backing and entry/array
  * allocations are owned independently per instance. Input must not alias obj.
- * The error callback runs once on the first failure, before cleanup. Default
- * mode resets the complete object on failure. Presence mode clears only its
- * flags and releases initialized resources; absent member storage is untouched.
+ * The error callback runs once on the first failure. If the initial syntax
+ * scan fails, the decoder zeroes the object or clears its presence flags
+ * before calling back. During decoding, it reports the error before releasing
+ * the partially initialized result. On failure, default mode resets the whole
+ * object. Presence mode releases initialized resources and clears its flags,
+ * leaving absent member storage untouched.
  * Do not parse over a live object without freeing it first. */
 bool json_unmarshal_ex(
 	const struct json_schema *schema, void *obj, char *json, size_t length,

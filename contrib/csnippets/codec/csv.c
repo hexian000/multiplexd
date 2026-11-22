@@ -6,19 +6,22 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 int csv_escape(char *restrict buf, size_t maxlen, const char *restrict field)
 {
-	size_t w = 0;
+	uintmax_t w = 0;
 
-	/* Macro to write a character to buffer, always incrementing position */
+	/* Saturate only when no buffer offset or int result can grow further. */
 #define WRITE_CH(ch)                                                           \
 	do {                                                                   \
-		if (w + 1 < maxlen) {                                          \
+		if (w < maxlen) {                                              \
 			buf[w] = (ch);                                         \
 		}                                                              \
-		w++;                                                           \
+		if (w < UINTMAX_MAX) {                                         \
+			w++;                                                   \
+		}                                                              \
 	} while (0)
 
 	/* Check if quoting is needed */
@@ -61,7 +64,7 @@ int csv_escape(char *restrict buf, size_t maxlen, const char *restrict field)
 	/* The int return cannot represent a count past INT_MAX; signal that with
 	 * -1 rather than an implementation-defined narrowing, matching json.c's
 	 * marshal_checked_int. */
-	if (w > (size_t)INT_MAX) {
+	if (w > INT_MAX) {
 		return -1;
 	}
 	return (int)w;

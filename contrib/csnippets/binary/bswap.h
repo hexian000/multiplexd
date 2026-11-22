@@ -6,40 +6,31 @@
 
 #include <stdint.h>
 
-/* Swap two integer lvalues. a and b must be side-effect-free (each is
- * evaluated more than once); unlike the former XOR swap, self-aliasing is safe
- * (INTSWAP(x, x) is a no-op) instead of zeroing both.
+/* Swap two modifiable integer lvalues, including bit-fields. Both values
+ * must be representable in uintmax_t and in both operands. Each expression
+ * must designate the same object on every evaluation and have no side
+ * effects. Overlapping operands must occupy exactly the same storage and have
+ * compatible unqualified types. Swapping an object with itself is safe.
  *
- * Contract: the operands must be unsigned, or signed holding a non-negative
- * value. Which of the two definitions below compiles depends on the toolchain,
- * and the portable one routes the value through uintmax_t, where a negative
- * signed value converts to a large unsigned one and back in an
- * implementation-defined way (C11 6.3.1.3p3). Restricting the contract is what
- * makes the two definitions interchangeable. */
+ * The temporary uses the macro's name. Neither operand may rely on an outer
+ * declaration of INTSWAP. The portable fallback requires the uintmax_t typedef
+ * from <stdint.h> to be visible at the call. */
 #ifndef INTSWAP
 #if defined(__GNUC__) && !defined(BINARY_INTSWAP_NO_TYPEOF)
+/* Unary plus yields a value whose type can be named even for a bit-field. */
 #define INTSWAP(a, b)                                                          \
 	do {                                                                   \
-		__typeof__(a) intswap_tmp_ = (a);                              \
+		__typeof__(+(a)) INTSWAP = (a);                                \
 		(a) = (b);                                                     \
-		(b) = intswap_tmp_;                                            \
+		(b) = INTSWAP;                                                 \
 	} while (0)
 #else /* !defined(__GNUC__) || defined(BINARY_INTSWAP_NO_TYPEOF) */
-/* Portable fallback without __typeof__: the round-trip through uintmax_t is
- * value-preserving for the operands the contract above admits -- unsigned, or
- * non-negative signed -- which is exactly why the contract is stated. The
- * assignment back to (b) narrows implicitly rather than through an explicit
- * cast: without __typeof__ there is no way to name the operand's type, and the
- * same reason rules out a typed temporary. On a __GNUC__ toolchain the
- * __typeof__ path above shadows this, so a test build defines
- * BINARY_INTSWAP_NO_TYPEOF to force this path to compile and be exercised,
- * mirroring BINARY_BSWAP_NO_BUILTIN below; production never defines it, so
- * shipped code is unchanged. */
+/* Every value admitted by the contract round-trips through uintmax_t. */
 #define INTSWAP(a, b)                                                          \
 	do {                                                                   \
-		uintmax_t intswap_tmp_ = (uintmax_t)(a);                       \
+		uintmax_t INTSWAP = (uintmax_t)(a);                            \
 		(a) = (b);                                                     \
-		(b) = intswap_tmp_;                                            \
+		(b) = INTSWAP;                                                 \
 	} while (0)
 #endif /* defined(__GNUC__) && !defined(BINARY_INTSWAP_NO_TYPEOF) */
 #endif /* INTSWAP */

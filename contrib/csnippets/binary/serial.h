@@ -31,7 +31,7 @@
 static inline uint_fast16_t
 serial_add16(const uint_fast16_t s, const uint_fast16_t n)
 {
-	return (s + n) & UINT16_C(0xFFFF);
+	return ((uintmax_t)s + n) & UINT16_C(0xFFFF);
 }
 
 /**
@@ -67,7 +67,7 @@ static inline bool serial_gt16(const uint_fast16_t i1, const uint_fast16_t i2)
 static inline uint_fast32_t
 serial_add32(const uint_fast32_t s, const uint_fast32_t n)
 {
-	return (s + n) & UINT32_C(0xFFFFFFFF);
+	return ((uintmax_t)s + n) & UINT32_C(0xFFFFFFFF);
 }
 
 /**
