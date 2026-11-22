@@ -743,27 +743,29 @@ def _reject_malformed_keywords(node, path="") -> None:
             _reject_malformed_keywords(value, path)
 
 
-def collect_scopes(node, prefix: str, path: str = "",
+def _child_path(path: "str | None", key: str) -> str:
+    return key if path is None else f"{path}.{key}"
+
+
+def _scope_name(prefix: str, path: "str | None") -> str:
+    return prefix if path is None else _join_ident(prefix, to_c_ident(path))
+
+
+def collect_scopes(node, prefix: str, path: "str | None" = None,
                    paths: "dict | None" = None):
     """Plan fixed objects and maps; map container values remain opaque."""
     if not isinstance(node, dict):
         return
     if node.get("type") == "object" and _infer_c_type(node)["kind"] != "dynamic":
-        name = prefix if not path else _join_ident(prefix, to_c_ident(path))
+        name = _scope_name(prefix, path)
         keys = sorted(node.get("properties", {}))
         if paths is not None:
             paths[name] = path
         yield name, keys, node
         for prop, child in sorted(node.get("properties", {}).items()):
-            child_path = f"{path}.{prop}" if path else prop
-            yield from collect_scopes(child, prefix, child_path, paths)
+            yield from collect_scopes(child, prefix, _child_path(path, prop), paths)
     elif node.get("type") == "array" and _infer_c_type(node)["kind"] == "array_object":
         yield from collect_scopes(node["items"], prefix, path, paths)
-
-
-def _required_set(node: dict) -> set:
-    """Return the set of required property names from a JSON Schema object node."""
-    return set(node.get("required", []))
 
 
 def _is_dynamic_object(prop_schema: dict) -> bool:
@@ -1319,29 +1321,6 @@ def make_fn_name(verb: str, scope_name: str, pfx: str, suffix: str = "") -> str:
     return _escape_function(_join_ident(*parts))
 
 
-def _scope_of_child(parent_path: str, prop_key: str, schema_pfx: str) -> str:
-    """Derive the scope name for a nested property (mirrors collect_scopes logic)."""
-    child_path = f"{parent_path}.{prop_key}" if parent_path else prop_key
-    return _join_ident(schema_pfx, to_c_ident(child_path))
-
-
-def _path_from_scope(scope_name: str, schema_pfx: str) -> str:
-    """Reverse-engineer the JSON path string from a scope name.
-
-    scope_name = schema_pfx                → ""
-    scope_name = _join_ident(schema_pfx, path_ident) → path_ident (dots encoded
-    as _).  ``_join_ident`` inserts a single '_' between the two, except when
-    schema_pfx already ends in '_' (a keyword-escaped stem such as ``int_``),
-    where it absorbs the separator -- so strip the schema_pfx and then one
-    leading '_' only if the join added one.
-    """
-    if scope_name == schema_pfx:
-        return ""
-    assert scope_name.startswith(schema_pfx)
-    rest = scope_name[len(schema_pfx):]
-    return rest[1:] if rest.startswith("_") else rest
-
-
 # ---------------------------------------------------------------------------
 # File-scope identifier planning
 # ---------------------------------------------------------------------------
@@ -1529,7 +1508,8 @@ class _IdentPlan:
     """
 
     def __init__(self, scope_paths: dict):
-        self._paths = scope_paths
+        self.paths = scope_paths
+        self.required_bits: dict = {}
         self.ordinary: dict = {}
         self.tag: dict = {}
         self.macro: dict = {}
@@ -1540,8 +1520,8 @@ class _IdentPlan:
         self.schema_table: dict = {}
 
     def where(self, scope_name: str) -> str:
-        path = self._paths.get(scope_name, "")
-        return f"property {path!r}" if path else "the root object"
+        path = self.paths[scope_name]
+        return f"property {path!r}" if path is not None else "the root object"
 
     @staticmethod
     def _foreign(ns: str, name: str) -> "str | None":
@@ -2393,7 +2373,7 @@ def _codec_structs(scopes, pfx, schema_pfx, plan):
         for key in keys:
             desc = _infer_c_type(node["properties"][key])
             kind = desc["kind"]
-            child = _ext(_scope_of_child(_path_from_scope(scope, schema_pfx), key, schema_pfx), pfx)
+            child = _ext(_scope_name(schema_pfx, _child_path(plan.paths[scope], key)), pfx)
             fname = _json_member(fields[key]) if kind == "dynamic" else fields[key]
             star = "*" if _is_array_kind(kind) else ""
             lines.append(f"\t{_value_type(desc, child)} {star}{fname};")
@@ -2469,7 +2449,7 @@ def _codec_field(ename, fname, key, prop, desc, scope, pfx, schema_pfx,
     if _is_array_kind(kind):
         parts += [".is_array = true", f".count_offset = offsetof(struct {ename}, {_count_member(fname)})"]
     if kind in ("object", "map", "array_object"):
-        child = _scope_of_child(_path_from_scope(scope, schema_pfx), key, schema_pfx)
+        child = _scope_name(schema_pfx, _child_path(plan.paths[scope], key))
         parts.append(f".child = &{plan.schema_table[child]}")
     if constraint:
         parts.append(f".constraint = &{constraint}")
@@ -2494,16 +2474,14 @@ def _codec_tables(scopes, pfx, schema_pfx, opts, plan):
                       f"\tstruct {ename} *obj = value;", "\tswitch (field) {"]
             lines += [f"\tcase {i}: obj->has_{fmap[key]} = present; break;" for i, key in enumerate(keys)]
             lines += ["\tdefault: break;", "\t}", "}"]
-        req = [key for key in keys if key in _required_set(node)] if opts.validate else []
-        if opts.do_unmarshal and len(req) > 64:
-            sys.exit(f"error: scope {scope!r} has {len(req)} required properties; at most 64 are supported")
+        req = plan.required_bits[scope]
         entries = []
         for key in keys:
             prop = node["properties"][key]
             desc = _infer_c_type(prop)
             cvar, clines = _codec_constraint(ename, fmap[key], prop, desc, opts, plan)
             lines += clines
-            rb = req.index(key) if key in req else -1
+            rb = req.get(key, -1)
             entries.append(_codec_field(ename, fmap[key], key, prop, desc, scope,
                                          pfx, schema_pfx, rb, cvar, plan))
         if entries:
@@ -2599,6 +2577,7 @@ def _codec_fast(scopes, pfx, opts, plan, prototypes=False):
             lines.append("\t}")
         lines += ["\tjson_codec_storage(schema, obj);", "}", ""]
         if opts.do_unmarshal:
+            req = plan.required_bits[scope]
             lines += [signatures["read"], "{", f"\tstruct {ename} *obj = value;"]
             if _PRESENCE:
                 lines += [f"\tobj->has_{fmap[key]} = false;" for key in keys]
@@ -2623,8 +2602,8 @@ def _codec_fast(scopes, pfx, opts, plan, prototypes=False):
                 lines.append(f"\t\t\tif (!json_codec_field(&schema->fields[{i}], obj, raw, raw_len, context, &field_path)) {{ goto fail; }}")
                 if _PRESENCE:
                     lines.append(f"\t\t\tobj->has_{fmap[key]} = true;")
-                if opts.validate and key in _required_set(node):
-                    rb = [k for k in keys if k in _required_set(node)].index(key)
+                if key in req:
+                    rb = req[key]
                     lines.append(f"\t\t\trequired |= UINT64_C(1) << {rb};")
                 lines.append("\t\t\tbreak;")
             lines += ["\t\tdefault:", "\t\t\tif (!json_codec_extra(schema, raw, raw_len, context, &field_path)) { goto fail; }",
@@ -2632,8 +2611,8 @@ def _codec_fast(scopes, pfx, opts, plan, prototypes=False):
                       "\t\tjson_codec_error(context, path, JSON_E_SYNTAX, NULL, json + iter);", "\t\tgoto fail;", "\t}",
                       "\tif (!context->fallback && required != schema->required_mask) {"]
             for i, key in enumerate(keys):
-                if opts.validate and key in _required_set(node):
-                    rb = [k for k in keys if k in _required_set(node)].index(key)
+                if key in req:
+                    rb = req[key]
                     lines += [f"\t\tif (!(required & (UINT64_C(1) << {rb}))) {{",
                               f"\t\t\tstruct json_path missing = {{.parent = path, .kind = JSON_PATH_PROPERTY, .key = {{schema->fields[{i}].name_len, (char *)schema->fields[{i}].name}}}};",
                               "\t\t\tjson_codec_error(context, &missing, JSON_E_REQUIRED, NULL, NULL);", "\t\t\tgoto fail;", "\t\t}"]
@@ -2699,7 +2678,13 @@ def _prepare(schema_path: Path, opts: argparse.Namespace):
     guard = "CSNIPPETS_SCHEMA_GEN_H_" + _ext(schema_pfx, pfx)
     plan = _plan_identifiers(scopes, paths, pfx, opts, guard)
     plan.constraints, plan.entries, plan.codec = {}, {}, {}
-    for scope, keys, _ in scopes:
+    for scope, keys, node in scopes:
+        required = set(node.get("required", [])) if opts.validate else set()
+        ordered = (key for key in keys if key in required)
+        bits = {key: i for i, key in enumerate(ordered)}
+        if opts.do_unmarshal and len(bits) > 64:
+            sys.exit(f"error: scope {scope!r} has {len(bits)} required properties; at most 64 are supported")
+        plan.required_bits[scope] = bits
         ename = _ext(scope, pfx)
         plan.schema_table[scope] = plan.table(_join_ident(ename, "schema"))
         if not keys:
