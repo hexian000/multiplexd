@@ -35,7 +35,36 @@ static struct {
 	size_t calls;
 	size_t allocated;
 	size_t freed;
+	size_t last_size;
 } dump_alloc;
+
+static bool count_comparisons;
+static size_t comparisons;
+static bool fail_psk_index;
+static bool psk_index_failed;
+
+int test_real_memcmp(const void *a, const void *b, size_t n) __asm__(
+	"__real_memcmp");
+int test_wrap_memcmp(const void *a, const void *b, size_t n) __asm__(
+	"__wrap_memcmp");
+int test_real_strcmp(const char *a, const char *b) __asm__("__real_strcmp");
+int test_wrap_strcmp(const char *a, const char *b) __asm__("__wrap_strcmp");
+
+int test_wrap_memcmp(const void *a, const void *b, size_t n)
+{
+	if (count_comparisons) {
+		comparisons++;
+	}
+	return test_real_memcmp(a, b, n);
+}
+
+int test_wrap_strcmp(const char *a, const char *b)
+{
+	if (count_comparisons) {
+		comparisons++;
+	}
+	return test_real_strcmp(a, b);
+}
 
 static struct config *rejection_probe_conf;
 static size_t rejection_probe_frees;
@@ -70,6 +99,9 @@ static void *dump_alloc_record(void *ptr)
 
 void *test_wrap_malloc(size_t size)
 {
+	if (dump_alloc.armed) {
+		dump_alloc.last_size = size;
+	}
 	if (dump_alloc_should_fail()) {
 		return NULL;
 	}
@@ -86,6 +118,10 @@ void *test_wrap_malloc(size_t size)
 
 void *test_wrap_calloc(size_t count, size_t size)
 {
+	if (fail_psk_index && count == 2 && size == sizeof(void *)) {
+		psk_index_failed = true;
+		return NULL;
+	}
 	if (dump_alloc_should_fail()) {
 		return NULL;
 	}
@@ -1803,8 +1839,8 @@ T_DECLARE_CASE(test_conf_inline_pem_preserves_authcert_entries)
 	const bool loaded = conf_inline_pem(conf, NULL);
 #ifdef CONF_TEST_WRAP_ALLOC
 	dump_alloc.armed = false;
-	/* Only the file-backed entry needs a read buffer. */
-	T_EXPECT_EQ(dump_alloc.calls, (size_t)1);
+	/* Only the file-backed entry needs read and retained buffers. */
+	T_EXPECT_EQ(dump_alloc.calls, (size_t)2);
 #endif
 	T_EXPECT(loaded);
 	T_EXPECT_STREQ(conf->tls_authcerts[0], "INLINE_CA_A");
@@ -2033,6 +2069,110 @@ T_DECLARE_CASE(test_conf_rejection_cleanup_on_failed_expectation)
 	T_EXPECT_EQ(inner.failed, 1);
 	T_EXPECT_EQ(rejection_probe_frees, (size_t)1);
 	T_EXPECT(rejection_probe_conf == NULL);
+}
+#endif /* CONF_TEST_WRAP_ALLOC */
+
+#ifdef CONF_TEST_WRAP_ALLOC
+T_DECLARE_CASE(test_conf_psk_duplicate_lookup_is_subquadratic)
+{
+	const size_t count = 512;
+	char *const json = malloc(CONF_MAXSIZE + 1);
+	T_CHECK(json != NULL);
+	T_CLEANUP(free, json);
+	size_t used = (size_t)snprintf(
+		json, CONF_MAXSIZE + 1,
+		"{\"mux_listen\":\"127.0.0.1:9000\",\"tls\":{\"psk\":{");
+	for (size_t i = 0; i < count; i++) {
+		const int n = snprintf(
+			json + used, CONF_MAXSIZE + 1 - used,
+			"%s\"peer%04zu\":" PSK_HEX, i == 0 ? "" : ",",
+			count - i);
+		T_CHECK(n > 0 && (size_t)n < CONF_MAXSIZE + 1 - used);
+		used += (size_t)n;
+	}
+	memcpy(json + used, "}}}", 4);
+	used += 3;
+	comparisons = 0;
+	count_comparisons = true;
+	struct config *const conf = conf_parse(json, used);
+	count_comparisons = false;
+	retain_cleanup(_t_, cleanup_conf, conf);
+	T_CHECK(conf != NULL);
+	T_EXPECT_EQ(conf->tls_psk_count, count);
+	T_EXPECT_STREQ(conf->tls_psk[0].id, "peer0512");
+	T_EXPECT_STREQ(conf->tls_psk[count - 1].id, "peer0001");
+	/* Leave room for parsing and sorting; a pairwise scan needs 130816. */
+	T_EXPECT(comparisons < count * 32);
+}
+
+T_DECLARE_CASE(test_conf_psk_duplicate_index_allocation_failure)
+{
+	char json[] = "{\"mux_listen\":\"127.0.0.1:9000\",\"tls\":{\"psk\":{"
+		      "\"beta\":" PSK_HEX ",\"alpha\":" PSK_HEX "}}}";
+	psk_index_failed = false;
+	fail_psk_index = true;
+	struct config *const conf = conf_parse(json, sizeof(json) - 1);
+	fail_psk_index = false;
+	retain_cleanup(_t_, cleanup_conf, conf);
+	T_EXPECT(psk_index_failed);
+	T_EXPECT(conf == NULL);
+}
+
+T_DECLARE_CASE(test_conf_inline_pem_retains_exact_capacity)
+{
+	char path[] = CONF_TEST_TMPDIR "/conf_sized_XXXXXX";
+	const char content[] = "short credential";
+	T_CHECK(write_tmpfile(path, content) == 0);
+	retain_path(_t_, path);
+	struct config *const conf = conf_new_default();
+	retain_cleanup(_t_, cleanup_conf, conf);
+	T_CHECK(conf != NULL);
+	char reference[sizeof(path) + 1];
+	(void)snprintf(reference, sizeof(reference), "@%s", path);
+	conf->tls_key = strdup(reference);
+	T_CHECK(conf->tls_key != NULL);
+
+	dump_erase_probe.armed = true;
+	dump_erase_probe.zeroed = false;
+	dump_erase_probe.frees = 0;
+	memset(&dump_alloc, 0, sizeof(dump_alloc));
+	dump_alloc.armed = true;
+	const bool ok = conf_inline_pem(conf, NULL);
+	dump_alloc.armed = false;
+	dump_erase_probe.armed = false;
+	T_CHECK(ok);
+	T_EXPECT_STREQ(conf->tls_key, content);
+	T_EXPECT_EQ(dump_alloc.last_size, sizeof(content));
+	T_EXPECT_EQ(dump_erase_probe.frees, (size_t)1);
+	T_EXPECT(dump_erase_probe.zeroed);
+}
+
+T_DECLARE_CASE(test_conf_inline_pem_sizing_failure_erases_read_buffer)
+{
+	char path[] = CONF_TEST_TMPDIR "/conf_sized_fail_XXXXXX";
+	T_CHECK(write_tmpfile(path, "secret") == 0);
+	retain_path(_t_, path);
+	struct config *const conf = conf_new_default();
+	retain_cleanup(_t_, cleanup_conf, conf);
+	T_CHECK(conf != NULL);
+	char reference[sizeof(path) + 1];
+	(void)snprintf(reference, sizeof(reference), "@%s", path);
+	conf->tls_key = strdup(reference);
+	T_CHECK(conf->tls_key != NULL);
+
+	dump_erase_probe.armed = true;
+	dump_erase_probe.zeroed = false;
+	dump_erase_probe.frees = 0;
+	memset(&dump_alloc, 0, sizeof(dump_alloc));
+	dump_alloc.armed = true;
+	dump_alloc.fail_at = 2;
+	const bool ok = conf_inline_pem(conf, NULL);
+	dump_alloc.armed = false;
+	dump_erase_probe.armed = false;
+	T_EXPECT(!ok);
+	T_EXPECT_STREQ(conf->tls_key, reference);
+	T_EXPECT_EQ(dump_erase_probe.frees, (size_t)1);
+	T_EXPECT(dump_erase_probe.zeroed);
 }
 #endif /* CONF_TEST_WRAP_ALLOC */
 
@@ -3149,6 +3289,10 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_conf_psk_rejects_bad_key),
 #ifdef CONF_TEST_WRAP_ALLOC
 	T_CASE(test_conf_rejection_cleanup_on_failed_expectation),
+	T_CASE(test_conf_psk_duplicate_lookup_is_subquadratic),
+	T_CASE(test_conf_psk_duplicate_index_allocation_failure),
+	T_CASE(test_conf_inline_pem_retains_exact_capacity),
+	T_CASE(test_conf_inline_pem_sizing_failure_erases_read_buffer),
 #endif
 	T_CASE(test_conf_psk_accepts_key_length_bounds),
 	T_CASE(test_conf_psk_trim_erases_vacated_tail),

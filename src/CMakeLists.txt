@@ -262,7 +262,7 @@ target_compile_definitions(conf_test PRIVATE
     CONF_TEST_TMPDIR="${CMAKE_BINARY_DIR}/tmp")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_property(TARGET conf_test PROPERTY INTERPROCEDURAL_OPTIMIZATION OFF)
-    target_link_options(conf_test PRIVATE "-Wl,--wrap=malloc,--wrap=calloc,--wrap=free")
+    target_link_options(conf_test PRIVATE "-Wl,--wrap=malloc,--wrap=calloc,--wrap=free,--wrap=memcmp,--wrap=strcmp")
     target_compile_definitions(conf_test PRIVATE CONF_TEST_WRAP_ALLOC=1)
 endif()
 

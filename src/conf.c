@@ -181,17 +181,6 @@ static bool psk_map_cb(
 	struct config *restrict conf, const char *restrict key,
 	const size_t key_len, const char *restrict val, const size_t val_len)
 {
-	for (size_t i = 0; i < conf->tls_psk_count; i++) {
-		const struct psk_entry *const restrict e = &conf->tls_psk[i];
-		if (e->id_len == key_len && memcmp(e->id, key, key_len) == 0) {
-			char escaped[257];
-			escape_identity(
-				escaped, sizeof(escaped), e->id, ESCAPE_PLAIN);
-			LOGE_F("tls.psk: duplicate entry for identity \"%s\"",
-			       escaped);
-			return false;
-		}
-	}
 	if (conf->tls_psk_count == conf->tls_psk_cap) {
 		struct psk_entry *const entries = conf_grow_array(
 			conf->tls_psk, &conf->tls_psk_cap,
@@ -219,6 +208,51 @@ static bool psk_map_cb(
 	}
 	conf->tls_psk_count++;
 	return true;
+}
+
+/* Sort a temporary index, leaving the first dialing identity and document
+ * order intact in the retained configuration. */
+struct psk_id {
+	const char *id;
+};
+
+static int psk_id_cmp(const void *a, const void *b)
+{
+	const struct psk_id *const ea = a;
+	const struct psk_id *const eb = b;
+	return strcmp(ea->id, eb->id);
+}
+
+static bool psk_check_duplicates(const struct config *conf)
+{
+	const size_t count = conf->tls_psk_count;
+	if (count < 2) {
+		return true;
+	}
+	struct psk_id *const entries = calloc(count, sizeof(*entries));
+	if (entries == NULL) {
+		LOGOOM();
+		return false;
+	}
+	for (size_t i = 0; i < count; i++) {
+		entries[i].id = conf->tls_psk[i].id;
+	}
+	qsort(entries, count, sizeof(*entries), psk_id_cmp);
+	bool valid = true;
+	for (size_t i = 1; i < count; i++) {
+		if (strcmp(entries[i - 1].id, entries[i].id) == 0) {
+			char escaped[257];
+			escape_identity(
+				escaped, sizeof(escaped), entries[i].id,
+				ESCAPE_PLAIN);
+			LOGE_F("tls.psk: duplicate entry for identity \"%s\"",
+			       escaped);
+			valid = false;
+			break;
+		}
+	}
+	free(entries);
+	return valid;
 }
 #endif /* WITH_TLS */
 
@@ -465,7 +499,7 @@ static bool conf_load_tls(
 			return false;
 		}
 	}
-	return true;
+	return psk_check_duplicates(cfg);
 }
 #else /* WITH_TLS */
 /* Reject a TLS credential in a build that cannot use it.  The whole tls object
@@ -1549,8 +1583,16 @@ static bool inline_field(
 		conf_free_sensitive(content, CONF_MAXSIZE + 1);
 		return false;
 	}
+	char *const retained = malloc(len + 1);
+	if (retained == NULL) {
+		LOGOOM();
+		conf_free_sensitive(content, CONF_MAXSIZE + 1);
+		return false;
+	}
+	memcpy(retained, content, len + 1);
+	conf_free_sensitive(content, CONF_MAXSIZE + 1);
 	free(*sp);
-	*sp = content;
+	*sp = retained;
 	return true;
 }
 
