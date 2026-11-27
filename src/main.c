@@ -179,7 +179,8 @@ static bool parse_gencerts_arg(const int argc, char *const *argv, int *i)
 	} else if (strcmp(option, "--keysize") == 0) {
 		OPT_REQUIRE_ARG(argc, argv, *i);
 		uintmax_t val;
-		if (!parse_uint_arg(argv[++*i], (uintmax_t)INT_MAX, &val)) {
+		if (!parse_uint_arg(argv[++*i], (uintmax_t)INT_MAX, &val) ||
+		    val == 0) {
 			LOGF_F("invalid keysize: %s", argv[*i]);
 			exit(EXIT_FAILURE);
 		}
@@ -243,9 +244,10 @@ static const char *oneshot_option(void)
 	return NULL;
 }
 
-/* The first option given that the one-shot run would never read, or NULL:
- * each one-shot option returns from main() before --daemonize and --user are
- * applied, and of them only --dump-config loads the --config file. */
+/* An option the one-shot run would never read, selected in the fixed order
+ * --daemonize, --user, --config, or NULL. Each one-shot option returns from
+ * main() before --daemonize and --user are applied, and of them only
+ * --dump-config loads the --config file. */
 static const char *oneshot_unread_option(void)
 {
 	if (args.daemonize) {
@@ -367,19 +369,16 @@ static int fail_startup(struct server *server, struct config *restrict conf)
 /* Whether identity (the -u argument) requests changing uid/gid, mirroring
  * drop_privileges()'s own [user][:[group]] colon-position parsing
  * (contrib/csnippets/os/daemon.c): uid changes unless identity starts with
- * ':' (empty user part); gid changes whenever a colon is present at all (an
- * explicit group, or a trailing colon that derives the user's primary
- * group from the passwd database). */
+ * ':' (empty user part); gid changes for an explicit group or a trailing
+ * colon after a nonempty user (deriving the user's primary group from the
+ * passwd database). A bare ':' requests neither change. */
 static void drop_privileges_requests(
 	const char *restrict identity, bool *restrict changes_uid,
 	bool *restrict changes_gid)
 {
 	*changes_uid = identity[0] != ':';
-	/* gid changes only for an explicit group (colon[1] != '\0') or a trailing
-	 * colon with a non-empty user (colon != identity, deriving the user's
-	 * primary group). A bare ":" resolves neither, so drop_privileges(":")
-	 * leaves gid untouched -- reporting a gid change there made the daemon
-	 * spuriously fail drop_privileges_verified when run as root. */
+	/* A bare ":" resolves neither credential; drop_privileges() rejects it
+	 * before the verification below runs. */
 	const char *const colon = strchr(identity, ':');
 	*changes_gid = colon != NULL && (colon[1] != '\0' || colon != identity);
 }
@@ -641,6 +640,11 @@ int main(int argc, char **argv)
 	}
 
 	struct ev_loop *const loop = EV_DEFAULT;
+	if (loop == NULL) {
+		LOGF("failed to initialize default event loop");
+		conf_free(conf);
+		return EXIT_FAILURE;
+	}
 
 	struct server *const server = server_new(loop, conf);
 	if (server == NULL) {

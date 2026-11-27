@@ -58,6 +58,19 @@ probe_dump_fwrite(const void *ptr, size_t size, size_t count, FILE *stream);
 static bool start_reload_probe(struct server *server);
 static void probe_daemonize(const char *identity, bool nochdir, bool noclose);
 static char *probe_getcwd(char *buf, size_t size);
+static struct {
+	bool fail_loop;
+	bool loop_requested;
+	bool server_created;
+	bool conf_freed;
+} startup_probe;
+static struct ev_loop *probe_default_loop(unsigned int flags);
+static struct server *
+probe_server_new(struct ev_loop *loop, struct config *conf);
+static void probe_conf_free(struct config *conf);
+#define ev_default_loop probe_default_loop
+#define server_new probe_server_new
+#define conf_free probe_conf_free
 #define getcwd probe_getcwd
 #define daemonize(identity, nochdir, noclose)                                  \
 	probe_daemonize(identity, nochdir, noclose)
@@ -65,6 +78,9 @@ static char *probe_getcwd(char *buf, size_t size);
 #define main mux_daemon_main
 #include "main.c"
 #undef main
+#undef ev_default_loop
+#undef server_new
+#undef conf_free
 #undef server_start
 #undef daemonize
 #undef getcwd
@@ -113,6 +129,33 @@ probe_dump_fwrite(const void *ptr, size_t size, size_t count, FILE *stream)
 	return fwrite(ptr, size, count, stream);
 }
 #endif /* WITH_TLS */
+
+static struct ev_loop *probe_default_loop(unsigned int flags)
+{
+	if (startup_probe.fail_loop) {
+		startup_probe.loop_requested = true;
+		return NULL;
+	}
+	return ev_default_loop(flags);
+}
+
+static struct server *
+probe_server_new(struct ev_loop *loop, struct config *conf)
+{
+	if (startup_probe.fail_loop) {
+		startup_probe.server_created = true;
+		return NULL;
+	}
+	return server_new(loop, conf);
+}
+
+static void probe_conf_free(struct config *conf)
+{
+	if (startup_probe.fail_loop && conf != NULL) {
+		startup_probe.conf_freed = true;
+	}
+	conf_free(conf);
+}
 
 struct reload_probe {
 	const char *active;
@@ -454,9 +497,8 @@ T_DECLARE_CASE(test_drop_privileges_requests_group_only)
 	T_EXPECT(gid);
 }
 
-/* A bare ":" resolves neither a user nor a group, so drop_privileges(":") is a
- * no-op: neither uid nor gid changes. Regression -- gid was reported as
- * changing, making the daemon spuriously fail drop_privileges_verified as root. */
+/* A bare ":" requests neither credential. drop_privileges() rejects that
+ * identity separately; this case pins only the request classification. */
 T_DECLARE_CASE(test_drop_privileges_requests_bare_colon)
 {
 	bool uid, gid;
@@ -537,6 +579,24 @@ T_DECLARE_CASE(test_parse_args_gencerts_options)
 	T_EXPECT_STREQ(args.identities, "a,b");
 }
 
+T_DECLARE_CASE(test_parse_args_rejects_explicit_zero_keysize)
+{
+	static char *const types[] = { "rsa", "ecdsa", "ed25519" };
+	for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+		reset_args();
+		char *argv[] = { "multiplexd", "--gencerts", "node",
+				 "--keytype",  types[i],     "--keysize",
+				 "0",	       NULL };
+		T_CALL_SUBCASE(expect_parse_args_rejects, 7, argv);
+		reset_args();
+		char *defaults[] = { "multiplexd", "--gencerts", "node",
+				     "--keytype",  types[i],	 NULL };
+		parse_args(5, defaults);
+		T_EXPECT_EQ(args.keysize, 0);
+		T_EXPECT_STREQ(args.keytype, types[i]);
+	}
+}
+
 /* Regression: only --gencerts reads the certificate options, so without it
  * each was stored and dropped -- an invalid --keytype included, since only
  * gencerts() validates one -- under a zero exit status. */
@@ -555,9 +615,8 @@ T_DECLARE_CASE(test_parse_args_rejects_gencerts_options_without_gencerts)
 		"multiplexd", "--keytype", "bogus", "--dump-config", NULL,
 	};
 	T_CALL_SUBCASE(expect_parse_args_rejects, 4, keytype);
-	/* 0 is also the field's unset value, so this pins that the option
-	 * itself is tracked rather than the value it stored. */
-	char *keysize[] = { "multiplexd", "--keysize", "0", NULL };
+	/* A positive size still requires --gencerts. */
+	char *keysize[] = { "multiplexd", "--keysize", "2048", NULL };
 	T_CALL_SUBCASE(expect_parse_args_rejects, 3, keysize);
 #if WITH_TLS
 	char *psk_sni[] = {
@@ -854,6 +913,33 @@ T_DECLARE_SUBCASE(check_config_symlink_reload, const enum reload_path location)
 	T_EXPECT(reload_probe.path_preserved);
 }
 
+T_DECLARE_CASE(test_startup_default_loop_failure_releases_config)
+{
+	struct reload_fixture *const fx = calloc(1, sizeof(*fx));
+	T_CHECK(fx != NULL);
+	fx->cwd_fd = -1;
+	T_CLEANUP(cleanup_reload_fixture, fx);
+	(void)snprintf(
+		fx->dir, sizeof(fx->dir), "%s/main_reload_XXXXXX",
+		MAIN_TEST_TMPDIR);
+	T_CHECK(mkdtemp(fx->dir) != NULL);
+	T_CALL_SUBCASE(write_reload_configs, fx->dir, RELOAD_UNLINKED_CWD);
+	char path[PATH_MAX];
+	(void)snprintf(path, sizeof(path), "%s/v1.json", fx->dir);
+	reset_args();
+	char *argv[] = { "multiplexd", "-c", path, NULL };
+	startup_probe.fail_loop = true;
+	startup_probe.loop_requested = false;
+	startup_probe.server_created = false;
+	startup_probe.conf_freed = false;
+	const int result = mux_daemon_main(3, argv);
+	startup_probe.fail_loop = false;
+	T_EXPECT_EQ(result, EXIT_FAILURE);
+	T_EXPECT(startup_probe.loop_requested);
+	T_EXPECT(!startup_probe.server_created);
+	T_EXPECT(startup_probe.conf_freed);
+}
+
 T_DECLARE_CASE(test_config_reload_replaced_relative_symlink)
 {
 	T_CALL_SUBCASE(check_config_symlink_reload, RELOAD_RELATIVE_SYMLINK);
@@ -876,6 +962,7 @@ T_DECLARE_CASE(test_config_reload_from_unlinked_cwd)
 
 static const struct testing_suite suite[] = {
 	T_CASE(test_config_reload_from_unlinked_cwd),
+	T_CASE(test_startup_default_loop_failure_releases_config),
 	T_CASE(test_config_reload_replaced_relative_symlink),
 	T_CASE(test_config_reload_replaced_absolute_symlink),
 	T_CASE(test_config_reload_replaced_parent_symlink),
@@ -901,6 +988,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_write_dump_accepts_a_complete_write),
 #if WITH_OPENSSL
 	T_CASE(test_parse_args_gencerts_options),
+	T_CASE(test_parse_args_rejects_explicit_zero_keysize),
 	T_CASE(test_parse_args_rejects_gencerts_options_without_gencerts),
 #endif
 #if WITH_TLS
