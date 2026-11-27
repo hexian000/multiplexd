@@ -195,38 +195,38 @@ class MainTests(unittest.TestCase):
             gprof, "terminate_process"))
         return spawn, run, command, terminate
 
-    def test_collision_cleanup_respects_executable_ownership(self):
-        for owned in (False, True):
-            with self.subTest(owned=owned):
-                rows = [PortOwnershipTests.row("[::]:8443", 42001)]
+    def test_busy_ports_preserve_independently_started_listeners(self):
+        realpath = gprof.os.path.realpath
+        listeners = ((8443, self.binary), (5201, Path("/tools/iperf3")),
+                     (9081, self.runtime / "unrelated"))
+        for port, executable in listeners:
+            with self.subTest(port=port, executable=executable):
+                rows = [PortOwnershipTests.row("[::]:%d" % port, 42001)]
                 processes = [mock.Mock(pid=100 + i) for i in range(3)]
                 for proc in processes:
                     proc.poll.return_value = None
                 with ExitStack() as stack:
-                    spawn, run, command, _ = self.benchmark_collaborators(
+                    spawn, run, command, terminate = self.benchmark_collaborators(
                         stack, processes, lambda *a, **k: "traffic", port_lines=rows)
+
+                    def process_path(path, *args, **kwargs):
+                        if str(path) == "/proc/42001/exe":
+                            return str(executable)
+                        return realpath(path, *args, **kwargs)
+
                     stack.enter_context(mock.patch.object(
-                        gprof, "_proc_exe", return_value=str(
-                            self.binary if owned else self.runtime / "unrelated")))
+                        gprof.os.path, "realpath", side_effect=process_path))
                     killed = stack.enter_context(mock.patch.object(
                         gprof.os, "kill", side_effect=lambda *args: rows.clear()))
-                    args = self.args + [
-                        "--skip-configure", "--skip-build", "--keep-profile-data"]
-                    if owned:
-                        self.assertEqual(gprof.main(args), 0)
-                    else:
-                        with self.assertRaisesRegex(SystemExit, "ports still in use"):
-                            gprof.main(args)
-                if owned:
-                    killed.assert_called_once_with(42001, signal.SIGTERM)
-                    self.assertEqual(spawn.call_count, 3)
-                    run.assert_called_once()
-                    command.assert_called_once()
-                else:
-                    killed.assert_not_called()
-                    spawn.assert_not_called()
-                    run.assert_not_called()
-                    command.assert_not_called()
+                    with self.assertRaisesRegex(SystemExit, "required ports.*in use") as error:
+                        gprof.main(self.args + [
+                            "--skip-configure", "--skip-build", "--keep-profile-data"])
+                    self.assertIn(str(port), str(error.exception))
+                killed.assert_not_called()
+                spawn.assert_not_called()
+                run.assert_not_called()
+                command.assert_not_called()
+                terminate.assert_not_called()
 
     def test_benchmark_refuses_service_exits_before_teardown(self):
         names = ("iperf3 server", "multiplexd server", "multiplexd client")
@@ -404,34 +404,10 @@ class PortOwnershipTests(unittest.TestCase):
                 with mock.patch.object(gprof, "_ss_listen_lines", return_value=[row]):
                     self.assertFalse(gprof.check_port_available(8443))
                     self.assertTrue(gprof.check_port_available(9081))
-                    self.assertEqual(gprof._parse_listening_pids(8443), [42001])
-                    self.assertEqual(gprof._parse_listening_pids(9081), [])
         for row in ("", "State Recv-Q Send-Q Local Address:Port Peer Address:Port",
                     "LISTEN 0 128 *:https *:0", "LISTEN 0 128 malformed *:0"):
             with self.subTest(row=row):
                 self.assertIsNone(gprof._line_listen_port(row))
-
-    def test_only_owned_listeners_are_signaled_once(self):
-        binary = (gprof.ROOT / "build/multiplexd").resolve()
-        iperf = (gprof.ROOT / "build/iperf3").resolve()
-        rows = [self.row("*:8443", 42001), self.row("[::]:8443", 42001),
-                self.row("*:9081", 42001), self.row("0.0.0.0:5201", 42002),
-                self.row("*:8443", 42003), self.row("*:8443", 42004),
-                self.row("*:8443", 42005), self.row("*:9999", 42006)]
-        exes = {42001: str(binary), 42002: str(iperf),
-                42003: str(gprof.ROOT / "build/unrelated"), 42004: None}
-        with ExitStack() as stack:
-            stack.enter_context(mock.patch.object(gprof, "_ss_listen_lines", return_value=rows))
-            stack.enter_context(mock.patch.object(gprof.os, "getpid", return_value=42005))
-            exe = stack.enter_context(mock.patch.object(gprof, "_proc_exe", side_effect=exes.get))
-            kill = stack.enter_context(mock.patch.object(gprof.os, "kill"))
-            stack.enter_context(mock.patch.object(gprof.time, "sleep"))
-            self.assertEqual(gprof.kill_leftover_on_ports(
-                [(8443, "mux"), (9081, "api"), (5201, "iperf")], [binary, iperf]), 2)
-        self.assertEqual(kill.call_args_list, [mock.call(42001, signal.SIGTERM),
-                                              mock.call(42002, signal.SIGTERM)])
-        self.assertNotIn(mock.call(42005), exe.call_args_list)
-        self.assertNotIn(mock.call(42006), exe.call_args_list)
 
 
 class BenchmarkProcessTests(unittest.TestCase):

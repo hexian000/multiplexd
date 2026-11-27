@@ -1088,37 +1088,40 @@ class CompareProcessIsolationTests(unittest.TestCase):
     def test_interrupt_reaps_owned_process_and_preserves_existing_service(self) -> None:
         service = subprocess.Popen(
             [sys.executable, "-c", "import os; os.read(0,1)"],
-            stdin=subprocess.PIPE)
-        command = (
-            "import pathlib,sys\n"
-            "sys.path.insert(0, %r)\n"
-            "from bench import run_owned_benchmark\n"
-            "child=[sys.executable,'-c',"
-            "'import os; print(os.getpid(),flush=True); os.read(0,1)']\n"
-            "raise SystemExit(run_owned_benchmark(child,pathlib.Path.cwd(),ports=()))\n"
-            % str(bench.ROOT / "scripts"))
-        try:
-            for signum in (signal.SIGINT, signal.SIGTERM):
-                with self.subTest(signal=signum):
-                    supervisor = subprocess.Popen(
-                        [sys.executable, "-c", command], cwd=bench.ROOT,
-                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-                    try:
-                        self.assertTrue(select.select([supervisor.stdout], [], [], 5)[0])
-                        child_pid = int(supervisor.stdout.readline())
-                        supervisor.send_signal(signum)
-                        self.assertEqual(supervisor.wait(timeout=5), 128 + signum)
-                        self.assertFalse(pathlib.Path("/proc", str(child_pid)).exists())
-                        self.assertIsNone(service.poll())
-                    finally:
-                        supervisor.stdin.close()
-                        supervisor.stdout.close()
-                        if supervisor.poll() is None:
-                            supervisor.terminate()
-                            supervisor.wait(timeout=5)
-        finally:
-            service.stdin.close()
-            service.wait(timeout=5)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(self.cleanup_process, service)
+        real_popen = subprocess.Popen
+        handlers = {signum: signal.getsignal(signum)
+                    for signum in (signal.SIGINT, signal.SIGTERM)}
+        for signum in handlers:
+            for phase in ("before launch", "after launch", "repeated signal"):
+                with self.subTest(signal=signum, phase=phase):
+                    launched = []
+                    def launch(*args: object, **kwargs: object) -> subprocess.Popen:
+                        if phase == "before launch":
+                            os.kill(os.getpid(), signum)
+                        proc = real_popen(*args, stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, **kwargs)
+                        self.addCleanup(self.cleanup_process, proc)
+                        launched.append(proc)
+                        if phase != "before launch":
+                            # Deliver while Popen has created its child but the
+                            # runner has not yet received the owned handle.
+                            os.kill(os.getpid(), signum)
+                            if phase == "repeated signal":
+                                other = signal.SIGTERM if signum == signal.SIGINT else signal.SIGINT
+                                os.kill(os.getpid(), other)
+                        return proc
+                    with mock.patch.object(bench.subprocess, "Popen", side_effect=launch):
+                        result = bench.run_owned_benchmark(
+                            [sys.executable, "-c", "import os; os.read(0,1)"],
+                            self.root, ports=())
+                    self.assertEqual(result, 128 + signum)
+                    for proc in launched:
+                        self.assertIsNotNone(proc.returncode, "owned child was not reaped")
+                        self.assertFalse(pathlib.Path("/proc", str(proc.pid)).exists())
+                    self.assertIsNone(service.poll(), "unrelated service was signaled")
+                    self.assertEqual({sig: signal.getsignal(sig) for sig in handlers}, handlers)
 
 
 class SamplerCleanupTests(unittest.TestCase):
@@ -1360,6 +1363,36 @@ class RepeatedMeasurementTests(unittest.TestCase):
                 with self.subTest(value=value), self.assertRaises(SystemExit):
                     bench.parse_cpu_set(value)
             self.assertEqual(bench.parse_cpu_set("0,2,4,6"), (0, 2, 4, 6))
+
+    def test_explicit_cpu_metadata_survives_unavailable_topology(self) -> None:
+        cpus = (0, 2, 4, 6)
+        cpu_info = "model name : fixture CPU\nflags : aes pclmulqdq sse4_1 ssse3\n"
+        tool = subprocess.CompletedProcess([], 0, stdout="fixture tool", stderr="")
+        for error in (OSError, ValueError):
+            for missing in (set(cpus), {2}, set()):
+                def core(cpu):
+                    if cpu in missing:
+                        raise error("unavailable topology")
+                    return (0, cpu // 2)
+                with self.subTest(error=error, missing=missing), \
+                     mock.patch.object(bench.os, "sched_getaffinity", return_value=set(cpus)), \
+                     mock.patch.object(bench, "cpu_core", side_effect=core), \
+                     mock.patch.object(pathlib.Path, "read_text", return_value=cpu_info), \
+                     mock.patch.object(bench.platform, "machine", return_value="x86_64"), \
+                     mock.patch.object(bench, "file_sha256", return_value="fixture digest"), \
+                     mock.patch.object(bench.subprocess, "run", return_value=tool), \
+                     mock.patch.dict(bench.os.environ, {"GODEBUG": ""}):
+                    selected = bench.parse_cpu_set("0,2,4,6")
+                    metadata = bench.benchmark_metadata(selected, [])
+                    self.assertEqual(metadata["role_cpus"], list(cpus))
+                    self.assertEqual(metadata["topology"], {
+                        str(cpu): None if cpu in missing else (0, cpu // 2) for cpu in cpus})
+                    encoded = bench.json.loads(bench.json.dumps(metadata))
+                    for cpu in missing:
+                        self.assertIsNone(encoded["topology"][str(cpu)])
+                    if missing:
+                        with self.assertRaisesRegex(SystemExit, "supply --cpus explicitly"):
+                            bench.select_cpus()
 
     def test_quiet_core_selection_is_done_before_measurement(self) -> None:
         before = {cpu: (100, 50) for cpu in range(10)}

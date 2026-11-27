@@ -110,66 +110,6 @@ def check_port_available(port: int) -> bool:
     return all(_line_listen_port(line) != port for line in _ss_listen_lines())
 
 
-def _parse_listening_pids(port: int) -> List[int]:
-    """Return the PIDs listening on *port* (any bind address)."""
-    pids: List[int] = []
-    for line in _ss_listen_lines():
-        if _line_listen_port(line) != port:
-            continue
-        # The process column is a single ``users:(("name",pid=N,fd=M))`` token,
-        # so scan the whole row rather than expecting a bare ``pid=`` field.
-        pids.extend(int(m) for m in re.findall(r"pid=(\d+)", line))
-    return pids
-
-
-def _proc_exe(pid: int) -> Optional[str]:
-    """Return *pid*'s executable path (canonical), or None if unreadable."""
-    try:
-        return os.path.realpath("/proc/%d/exe" % pid)
-    except OSError:
-        return None
-
-
-def kill_leftover_on_ports(
-        ports: Sequence[tuple[int, str]],
-        allowed_exes: Sequence[Path],
-) -> int:
-    """SIGTERM leftover processes holding any of the *ports* (port, desc)
-    pairs, but only when the process executable is one of *allowed_exes* (this
-    project's multiplexd or the iperf3 this script drives). Several of these
-    ports (e.g. 8443, 9081) commonly collide with unrelated local dev services,
-    so a process whose ownership cannot be positively confirmed is left alone
-    rather than killed. Returns the count of processes terminated."""
-    allowed = {os.path.realpath(str(exe)) for exe in allowed_exes}
-    killed_pids: set[int] = set()
-    for port, desc in ports:
-        for pid in _parse_listening_pids(port):
-            if pid == os.getpid():
-                continue
-            if pid in killed_pids:
-                continue
-            exe = _proc_exe(pid)
-            if exe is None:
-                log("skipping pid %d on port %d (%s): cannot read "
-                    "/proc/%d/exe to confirm it belongs to this project"
-                    % (pid, port, desc, pid))
-                continue
-            if exe not in allowed:
-                log("skipping pid %d on port %d (%s): %s is not this "
-                    "project's multiplexd or iperf3" % (pid, port, desc, exe))
-                continue
-            try:
-                os.kill(pid, signal.SIGTERM)
-                killed_pids.add(pid)
-                log("terminated leftover pid %d on port %d (%s)" %
-                    (pid, port, desc))
-            except OSError:
-                pass
-    if killed_pids:
-        time.sleep(1.0)
-    return len(killed_pids)
-
-
 def _log_lines(stream: TextIO) -> Iterator[str]:
     """Stream splitlines-compatible lines, retaining only an incomplete line."""
     parts: List[str] = []
@@ -956,7 +896,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 removed = remove_stale_profile_data(profile_build_dir)
                 log("removed %d stale gprof files" % removed)
 
-            # --- pre-flight: port availability & leftover cleanup ---
+            # Check ports before starting any process owned by this run.
             required_ports = [
                 (5201, "iperf3 server"),
                 (5202, "multiplexd client listen"),
@@ -969,23 +909,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if not check_port_available(port):
                     unavailable.append("%d (%s)" % (port, desc))
             if unavailable:
-                log("ports in use: %s — attempting cleanup" %
-                    ", ".join(unavailable))
-                removed = kill_leftover_on_ports(
-                    required_ports, [binary_path, Path(iperf3)])
-                if removed:
-                    log("cleaned up %d leftover process(es); re-checking ports" % removed)
-                    time.sleep(0.5)
-                still_unavailable: list[str] = []
-                for port, desc in required_ports:
-                    if not check_port_available(port):
-                        still_unavailable.append("%d (%s)" % (port, desc))
-                if still_unavailable:
-                    raise SystemExit(
-                        "required ports still in use after cleanup: %s\n"
-                        "Please stop the conflicting processes and try again."
-                        % ", ".join(still_unavailable)
-                    )
+                raise SystemExit(
+                    "required ports in use: %s\n"
+                    "Please stop the conflicting processes and try again."
+                    % ", ".join(unavailable)
+                )
 
             server_log_path = profile_build_dir / "multiplexd-server.log"
             client_log_path = profile_build_dir / "multiplexd-client.log"

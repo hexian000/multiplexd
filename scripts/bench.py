@@ -217,6 +217,7 @@ def run_owned_benchmark(command: Sequence[str], cwd: Path, *,
     binary = daemon_binary.resolve() if daemon_binary else None
     previous_handlers = {}
     waiter = threading.Event()
+    interrupted_signal: Optional[int] = None
 
     def exit_status(pid: int) -> Optional[os.waitid_result]:
         # Keep the leader waitable until the final group signal: its PID then
@@ -224,7 +225,10 @@ def run_owned_benchmark(command: Sequence[str], cwd: Path, *,
         return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
 
     def interrupted(signum: int, _frame: object) -> None:
-        raise KeyboardInterrupt(signum)
+        nonlocal interrupted_signal
+        # Do not unwind Popen before its child handle is assigned below.
+        if interrupted_signal is None:
+            interrupted_signal = signum
 
     for signum in (signal.SIGINT, signal.SIGTERM):
         previous_handlers[signum] = signal.signal(signum, interrupted)
@@ -238,6 +242,8 @@ def run_owned_benchmark(command: Sequence[str], cwd: Path, *,
         proc = subprocess.Popen(command, **launch)
         deadline = time.monotonic() + timeout_seconds
         while True:
+            if interrupted_signal is not None:
+                return 128 + interrupted_signal
             if binary is not None:
                 sample_session_cpu(proc.pid, binary, ticks)
             status = exit_status(proc.pid)
@@ -252,8 +258,6 @@ def run_owned_benchmark(command: Sequence[str], cwd: Path, *,
             if remaining <= 0:
                 return 124
             waiter.wait(min(RESOURCE_SAMPLE_INTERVAL, remaining))
-    except KeyboardInterrupt as exc:
-        return 128 + int(exc.args[0])
     finally:
         try:
             for signum in previous_handlers:
@@ -2052,12 +2056,18 @@ def benchmark_metadata(cpus: Sequence[int], binaries: Sequence[Path]) -> Dict[st
         raise SystemExit("GODEBUG disables required AES-GCM hardware; matched comparison unavailable")
     model = next((line.split(":", 1)[1].strip() for line in cpu_info.splitlines()
                   if line.startswith("model name")), platform.machine())
+    topology = {}
+    for cpu in cpus:
+        try:
+            topology[str(cpu)] = cpu_core(cpu)
+        except (OSError, ValueError):
+            topology[str(cpu)] = None
     return {
         "host": platform.node(), "kernel": platform.release(), "machine": platform.machine(),
         "method": "paired-receiver-goodput-v1", "GODEBUG": debug,
         "harness_sha256": file_sha256(Path(__file__)),
         "cpu_model": model, "allowed_cpus": sorted(os.sched_getaffinity(0)), "role_cpus": list(cpus),
-        "topology": {str(cpu): cpu_core(cpu) for cpu in cpus},
+        "topology": topology,
         "go_binaries": {str(path): version(["go", "version", "-m", str(path)])
                         for path in binaries if path.name != "multiplexd"},
         "compiler": version(["cc", "--version"]), "iperf3": version(["iperf3", "--version"]),
