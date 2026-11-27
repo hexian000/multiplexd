@@ -8,6 +8,7 @@ TCP sockets to verify transport cancellation and half-close behavior.
 from __future__ import annotations
 
 import argparse
+import io
 import select
 import socket
 import subprocess
@@ -23,6 +24,39 @@ import smoke_test
 
 
 _REAL_DAEMONS = smoke_test.Daemons
+
+
+class DurationArgumentTests(unittest.TestCase):
+    def test_finite_positive_durations_and_default(self) -> None:
+        self.assertEqual(smoke_test.parse_args([]).duration, 8.0)
+        for value in ("0.125", "1", "60"):
+            with self.subTest(value=value):
+                args = smoke_test.parse_args(["--duration", value])
+                self.assertEqual(args.duration, float(value))
+                self.assertEqual(
+                    smoke_test.make_sizes(args).fuzz_duration, float(value))
+
+    def test_invalid_durations_are_argument_errors(self) -> None:
+        for value in ("nan", "inf", "-inf", "1e309", "0", "-0", "-1"):
+            with self.subTest(value=value):
+                errors = io.StringIO()
+                with mock.patch("sys.stderr", errors):
+                    with self.assertRaises(SystemExit) as caught:
+                        smoke_test.parse_args(["--duration=" + value])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn(
+                    "--duration must be a finite positive number",
+                    errors.getvalue())
+
+    def test_invalid_duration_stops_before_startup(self) -> None:
+        with mock.patch.object(smoke_test, "ensure_project_root") as prepare:
+            with mock.patch.object(smoke_test, "Daemons") as daemons:
+                with mock.patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit) as caught:
+                        smoke_test.main(["--duration=inf"])
+        self.assertEqual(caught.exception.code, 2)
+        prepare.assert_not_called()
+        daemons.assert_not_called()
 
 
 class _FakeDaemons:

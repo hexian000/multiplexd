@@ -64,6 +64,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import math
 import random
 import re
 import select
@@ -2797,8 +2798,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="logs/work dir (default: a new build/smoke_<timestamp>)")
     parser.add_argument("--seed", type=int,
                         help="random seed for reproducibility")
-    parser.add_argument("--duration", type=float, default=8.0,
-                        help="time budget (s) for time-based scenarios")
+    parser.add_argument(
+        "--duration", type=float, default=8.0,
+        help="finite positive time budget (s) for time-based scenarios")
     parser.add_argument("--quick", action="store_true",
                         help="smaller sizes/counts for a fast run")
     parser.add_argument("--loglevel", type=int, default=6,
@@ -2807,7 +2809,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="set both stream_window and session_window")
     parser.add_argument("--only",
                         help="comma-separated scenario names to run")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.duration) or args.duration <= 0:
+        parser.error("--duration must be a finite positive number")
+    return args
 
 
 def parse_only(value: Optional[str]) -> Optional[set]:
