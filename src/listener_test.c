@@ -2,8 +2,8 @@
  * This code is licensed under MIT license (see LICENSE for details) */
 
 /* listener_test.c - real-socket tests for the listener public API. Compiles
- * listener.c locally to inject nonblocking-setup failures; other dependencies
- * are linked real. */
+ * listener.c locally to inject accept and nonblocking-setup failures; other
+ * dependencies are linked real. */
 
 #include "listener.h"
 
@@ -25,6 +25,18 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+static int g_accept_error;
+
+static int test_accept(const int fd, struct sockaddr *addr, socklen_t *addrlen)
+{
+	if (g_accept_error != 0) {
+		errno = g_accept_error;
+		g_accept_error = 0;
+		return -1;
+	}
+	return accept(fd, addr, addrlen);
+}
+
 static bool g_fail_nonblock;
 static int g_failed_nonblock_fd = -1;
 
@@ -39,9 +51,11 @@ static int test_socket_set_nonblock(const int fd)
 	return socket_set_nonblock(fd);
 }
 
+#define accept test_accept
 #define socket_set_nonblock test_socket_set_nonblock
 #include "listener.c"
 #undef socket_set_nonblock
+#undef accept
 
 static const struct conf_socket_opts g_socket_opts = {
 	.backlog = 4,
@@ -617,6 +631,55 @@ T_DECLARE_CASE(test_listener_accept_drains_multiple_in_one_wakeup)
 	T_EXPECT(accepted_v >= 2u);
 }
 
+/* Inject one transient failure before accepting a real queued connection.
+ * Invoking only the pending callback makes an early end of the drain visible:
+ * a second kernel readiness event cannot hide a missed immediate retry. */
+T_DECLARE_SUBCASE(accept_retries_immediately, int error)
+{
+	struct ev_loop *const loop = ev_loop_new(EVFLAG_AUTO);
+	T_CHECK(loop != NULL);
+	reset_serve_spy();
+
+	struct listener l;
+	uint_least64_t accepted = 0;
+	listener_init(&l, &g_accept_opts, test_serve, NULL, &accepted);
+	const union sockaddr_max sa = make_loopback_any(AF_INET);
+	T_CHECK(listener_start(&l, loop, &sa.sa));
+	union sockaddr_max peer;
+	T_CHECK(listener_get_addr(&l, &peer));
+	const int cfd = socket(AF_INET, SOCK_STREAM, 0);
+	T_CHECK(cfd >= 0);
+	T_CHECK(connect(cfd, &peer.sa, sa_len(&peer.sa)) == 0);
+
+	g_accept_error = error;
+	ev_feed_event(loop, &l.w_accept, EV_READ);
+	ev_invoke_pending(loop);
+	const bool injected = g_accept_error == 0;
+	g_accept_error = 0;
+	const bool accept_active = ev_is_active(&l.w_accept);
+	const bool timer_active = ev_is_active(&l.w_timer);
+
+	(void)close(cfd);
+	listener_stop(&l, loop);
+	ev_loop_destroy(loop);
+
+	T_EXPECT(injected);
+	T_EXPECT_EQ(g_serve_calls, 1);
+	T_EXPECT_EQ(accepted, 1u);
+	T_EXPECT(accept_active);
+	T_EXPECT(!timer_active);
+}
+
+T_DECLARE_CASE(test_listener_accept_interrupted_retries_immediately)
+{
+	T_CALL_SUBCASE(accept_retries_immediately, EINTR);
+}
+
+T_DECLARE_CASE(test_listener_accept_aborted_retries_immediately)
+{
+	T_CALL_SUBCASE(accept_retries_immediately, ECONNABORTED);
+}
+
 T_DECLARE_CASE(test_listener_stop_and_restart_binds_again)
 {
 	struct ev_loop *const loop = ev_loop_new(EVFLAG_AUTO);
@@ -777,6 +840,8 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_listener_serve_fn_called),
 	T_CASE(test_listener_serve_fn_called_ipv6),
 	T_CASE(test_listener_accept_drains_multiple_in_one_wakeup),
+	T_CASE(test_listener_accept_interrupted_retries_immediately),
+	T_CASE(test_listener_accept_aborted_retries_immediately),
 	T_CASE(test_listener_stop_and_restart_binds_again),
 	T_CASE(test_listener_accept_network_error_keeps_accepting),
 	T_CASE(test_listener_accept_invalid_fd_backs_off),

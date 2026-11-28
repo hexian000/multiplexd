@@ -1,15 +1,16 @@
 /* multiplexd (c) 2022-2026 He Xian <hexian000@outlook.com>
  * This code is licensed under MIT license (see LICENSE for details) */
 
-/* genpsk_test.c - black-box tests for pre-shared key generation in genpsk.c
- * via its public API. Dependencies: links the real genpsk.c + TLS backend
- * (no-op when TLS disabled). */
+/* genpsk_test.c - tests for pre-shared key generation via its public API.
+ * Compiles genpsk.c locally for deterministic prerequisite failure injection;
+ * other dependencies use the real TLS backend (no-op when TLS disabled). */
 
 #if WITH_TLS
 
 #include "genpsk.h"
 
 #include "shim/tls.h"
+#include "shim/util.h"
 
 #include "utils/slog.h"
 #include "utils/testing.h"
@@ -27,6 +28,47 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+static bool deterministic_entropy;
+static int entropy_calls;
+static int label_calls;
+static int fail_entropy_call;
+static int fail_label_call;
+static bool earlier_key_written;
+
+static bool test_csprng_bytes(unsigned char *buf, const size_t len)
+{
+	if (!deterministic_entropy) {
+		return csprng_bytes(buf, len);
+	}
+	entropy_calls++;
+	if (entropy_calls == fail_entropy_call) {
+		earlier_key_written = access("alpha.psk", F_OK) == 0;
+		return false;
+	}
+	memset(buf, entropy_calls, len);
+	return true;
+}
+
+static bool test_tls_psk_label(
+	const unsigned char *key, const size_t key_len, char *label,
+	size_t *label_len)
+{
+	if (deterministic_entropy) {
+		label_calls++;
+		if (label_calls == fail_label_call) {
+			earlier_key_written = access("alpha.psk", F_OK) == 0;
+			return false;
+		}
+	}
+	return tls_psk_label(key, key_len, label, label_len);
+}
+
+#define csprng_bytes test_csprng_bytes
+#define tls_psk_label test_tls_psk_label
+#include "genpsk.c"
+#undef tls_psk_label
+#undef csprng_bytes
 
 /* One key file: lowercase hex digits for the whole key, then a newline. */
 enum { PSK_FILE_LEN = TLS_PSK_MIN_LEN * 2 + 1 };
@@ -545,7 +587,54 @@ T_DECLARE_CASE(test_genpsk_failed_list_leaves_no_file)
 	T_EXPECT_EQ(long_entries, 0);
 }
 
+/* Both prerequisite failures occur on the second name after a successful
+ * write. A retry with deterministic entropy proves the directory is writable
+ * and rollback leaves no exclusive-create conflict behind. */
+T_DECLARE_SUBCASE(prerequisite_failure_rolls_back, bool entropy_failure)
+{
+	char tmpl[] = GENPSK_TEST_TEMPLATE;
+	char origdir[PATH_MAX];
+	T_CHECK(enter_tmpdir(tmpl, origdir, sizeof(origdir)));
+
+	entropy_calls = 0;
+	label_calls = 0;
+	earlier_key_written = false;
+	fail_entropy_call = entropy_failure ? 2 : 0;
+	fail_label_call = entropy_failure ? 0 : 2;
+	deterministic_entropy = true;
+	const bool ok = genpsk("alpha,beta");
+	const bool injected =
+		earlier_key_written &&
+		(entropy_failure ? entropy_calls == 2 : label_calls == 2);
+	const int entries = count_entries();
+	fail_entropy_call = 0;
+	fail_label_call = 0;
+	const bool retry_ok = genpsk("alpha,beta");
+	const int retry_entries = count_entries();
+	deterministic_entropy = false;
+
+	leave_tmpdir(origdir, tmpl);
+
+	T_EXPECT(!ok);
+	T_EXPECT(injected);
+	T_EXPECT_EQ(entries, 0);
+	T_EXPECT(retry_ok);
+	T_EXPECT_EQ(retry_entries, 2);
+}
+
+T_DECLARE_CASE(test_genpsk_entropy_failure_rolls_back)
+{
+	T_CALL_SUBCASE(prerequisite_failure_rolls_back, true);
+}
+
+T_DECLARE_CASE(test_genpsk_label_failure_rolls_back)
+{
+	T_CALL_SUBCASE(prerequisite_failure_rolls_back, false);
+}
+
 static const struct testing_suite suite[] = {
+	T_CASE(test_genpsk_entropy_failure_rolls_back),
+	T_CASE(test_genpsk_label_failure_rolls_back),
 	T_CASE(test_genpsk_writes_lowercase_hex_key),
 	T_CASE(test_genpsk_multiple_names_get_distinct_keys),
 	T_CASE(test_genpsk_skips_all_space_name_token),

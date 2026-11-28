@@ -306,9 +306,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WITH_OPENSSL)
         GENCERTS_TEST_WRAP_SUBJECT=1)
 endif()
 
-# Always registered; no-op when TLS disabled.
+# Includes genpsk.c locally for prerequisite failure injection; always
+# registered, and a no-op when TLS is disabled.
 add_src_test(genpsk_test
-    genpsk.c genpsk.h
+    genpsk.h
     genpsk_test.c
 )
 target_compile_definitions(genpsk_test PRIVATE

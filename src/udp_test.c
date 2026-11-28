@@ -392,6 +392,19 @@ static void udp_fixture_teardown(struct udp_fixture *restrict fx)
 	}
 }
 
+static bool fail_client_timeout;
+static int failed_client_fd;
+
+static int client_set_timeout(const int fd, const struct timeval *tv)
+{
+	if (fail_client_timeout) {
+		failed_client_fd = fd;
+		errno = EIO;
+		return -1;
+	}
+	return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tv, sizeof(*tv));
+}
+
 /* A blocking loopback UDP socket with a 1 s receive timeout, so a lost reply
  * fails the case instead of hanging it. */
 static int client_socket(void)
@@ -401,13 +414,41 @@ static int client_socket(void)
 		return -1;
 	}
 	const struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if (client_set_timeout(fd, &tv) != 0) {
+		(void)close(fd);
+		return -1;
+	}
 	if (bind(fd, &loopback_any_port()->sa, sizeof(struct sockaddr_in)) !=
 	    0) {
 		(void)close(fd);
 		return -1;
 	}
 	return fd;
+}
+
+T_DECLARE_CASE(test_client_timeout_failure_closes_socket)
+{
+	fail_client_timeout = true;
+	const int result = client_socket();
+	fail_client_timeout = false;
+	const bool closed =
+		fcntl(failed_client_fd, F_GETFD) == -1 && errno == EBADF;
+	if (result >= 0) {
+		(void)close(result);
+	}
+	const int healthy = client_socket();
+	struct timeval tv = { 0 };
+	socklen_t len = sizeof(tv);
+	const bool timed =
+		healthy >= 0 &&
+		getsockopt(healthy, SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0 &&
+		tv.tv_sec == 1;
+	if (healthy >= 0) {
+		(void)close(healthy);
+	}
+	T_EXPECT_EQ(result, -1);
+	T_EXPECT(closed);
+	T_EXPECT(timed);
 }
 
 static bool
@@ -1724,6 +1765,7 @@ T_DECLARE_CASE(test_flows_reset_is_silent)
 }
 
 static const struct testing_suite suite[] = {
+	T_CASE(test_client_timeout_failure_closes_socket),
 	T_CASE(test_listener_borrowed_delivery_storage_and_socket_lifetime),
 	T_CASE(test_flows_alloc_id_parity_and_wrap),
 	T_CASE(test_flows_odd_id_exhaustion_and_recovery),
