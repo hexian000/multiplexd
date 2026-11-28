@@ -528,6 +528,13 @@ static bool tls_ctx_set_alpn(
 		c->alpn_cb_registered = true;
 		return true;
 	}
+	/* The extension data has a 16-bit length and includes the 2-byte
+	 * ProtocolNameList length before the packed names. */
+	if (wire->len > UINT16_MAX - 2) {
+		LOGE("ALPN offer too long");
+		free(wire);
+		return false;
+	}
 	/* SSL_CTX_set_alpn_protos copies the buffer and, unusually, returns 0
 	 * on success. Fail closed (matching the mbedTLS backend) instead of
 	 * silently proceeding without the ALPN the caller configured.  The copy
@@ -1699,11 +1706,12 @@ bool tls_peer_cert_uri_sans_foreach(
 	if (cert == NULL) {
 		return false;
 	}
+	int critical = 0;
 	GENERAL_NAMES *const names =
-		X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+		X509_get_ext_d2i(cert, NID_subject_alt_name, &critical, NULL);
 	X509_free(cert);
 	if (names == NULL) {
-		return true;
+		return critical == -1;
 	}
 	bool ok = true;
 	const int num = sk_GENERAL_NAME_num(names);
@@ -1740,10 +1748,14 @@ bool tls_peer_cert_uri_sans(
 	}
 	/* X509_get_ext_d2i() decodes into an independently owned object, so the
 	 * certificate is released before the names are walked. */
+	int critical = 0;
 	GENERAL_NAMES *const names =
-		X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+		X509_get_ext_d2i(cert, NID_subject_alt_name, &critical, NULL);
 	X509_free(cert);
 	if (names == NULL) {
+		if (critical != -1) {
+			return false;
+		}
 		/* No subjectAltName extension at all: zero names, not an error. */
 		*out = NULL;
 		*count = 0;

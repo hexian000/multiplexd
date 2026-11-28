@@ -19,6 +19,24 @@
 
 #include "tls.h"
 
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+static X509 *injected_peer_cert;
+
+static X509 *backend_peer_certificate(const SSL *ssl)
+{
+	if (injected_peer_cert == NULL) {
+		return SSL_get1_peer_certificate(ssl);
+	}
+	if (X509_up_ref(injected_peer_cert) != 1) {
+		return NULL;
+	}
+	return injected_peer_cert;
+}
+
+#define SSL_get1_peer_certificate(ssl) backend_peer_certificate(ssl)
+
 /* Count only project-owned backend allocations, not TLS library internals. */
 #include <stdbool.h>
 #include <stdlib.h>
@@ -50,6 +68,7 @@ static void *backend_calloc(size_t count, size_t size)
 #include "tls_openssl.c"
 #undef malloc
 #undef calloc
+#undef SSL_get1_peer_certificate
 
 #include "utils/slog.h"
 #include "utils/testing.h"
@@ -58,6 +77,7 @@ static void *backend_calloc(size_t count, size_t size)
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/obj_mac.h>
 #include <openssl/pem.h>
 #include <openssl/prov_ssl.h>
 #include <openssl/safestack.h>
@@ -654,6 +674,100 @@ T_DECLARE_CASE(test_alpn_uses_one_backend_allocation)
 	release_cleanup(_t_, cleanup_ctx, ctx);
 }
 
+T_DECLARE_CASE(test_alpn_offer_encoded_length_limit)
+{
+	/* 255 full-sized names plus a final 252-byte name encode to 65533
+	 * bytes. One more name byte exceeds the extension data length. */
+	char *const list = malloc(65535);
+	T_CHECK(list != NULL);
+	T_CLEANUP(free, list);
+	for (size_t i = 0; i < 255; i++) {
+		memset(list + i * 256, 'a', 255);
+		list[i * 256 + 255] = ',';
+	}
+	memset(list + (size_t)255 * 256, 'b', 253);
+	list[65532] = '\0';
+	struct tls_config conf = {
+		.psk = psk_key,
+		.psk_len = sizeof(psk_key),
+		.alpn = list,
+	};
+	struct tls_context *ctx = tls_ctx_client(&conf);
+	T_CHECK(ctx != NULL);
+	T_CLEANUP(cleanup_ctx, ctx);
+	release_cleanup(_t_, cleanup_ctx, ctx);
+	list[65532] = 'b';
+	list[65533] = '\0';
+	ctx = tls_ctx_client(&conf);
+	T_CLEANUP(cleanup_ctx, ctx);
+	T_EXPECT(ctx == NULL);
+}
+
+static void clear_injected_peer(void *data)
+{
+	(void)data;
+	injected_peer_cert = NULL;
+}
+
+static void cleanup_octets(void *data)
+{
+	ASN1_OCTET_STRING_free(data);
+}
+
+static void cleanup_extension(void *data)
+{
+	X509_EXTENSION_free(data);
+}
+
+static void count_uri(void *ctx, const unsigned char *uri, size_t len)
+{
+	(void)uri;
+	(void)len;
+	(*(size_t *)ctx)++;
+}
+
+T_DECLARE_CASE(test_uri_san_decode_failure_is_not_absence)
+{
+	struct tls_context *const ctx = tls_ctx_new(TLS_client_method());
+	T_CHECK(ctx != NULL);
+	T_CLEANUP(cleanup_ctx, ctx);
+	struct tls_connection *const conn = tls_client(ctx, -1);
+	T_CHECK(conn != NULL);
+	T_CLEANUP(cleanup_conn, conn);
+	X509 *const cert = X509_new();
+	T_CHECK(cert != NULL);
+	T_CLEANUP(cleanup_cert, cert);
+	injected_peer_cert = cert;
+	T_CLEANUP(clear_injected_peer, NULL);
+	char **names = NULL;
+	size_t count = 99;
+	size_t visited = 0;
+	T_EXPECT(tls_peer_cert_uri_sans(conn, &names, &count));
+	T_EXPECT(names == NULL);
+	T_EXPECT_EQ(count, (size_t)0);
+	T_EXPECT(tls_peer_cert_uri_sans_foreach(conn, count_uri, &visited));
+	/* A present but invalid DER value makes the real decoder fail with
+	 * criticality 0 or 1, as an allocation failure would. */
+	ASN1_OCTET_STRING *const value = ASN1_OCTET_STRING_new();
+	T_CHECK(value != NULL);
+	T_CLEANUP(cleanup_octets, value);
+	T_CHECK(ASN1_OCTET_STRING_set(value, (const unsigned char *)"x", 1) ==
+		1);
+	X509_EXTENSION *const ext = X509_EXTENSION_create_by_NID(
+		NULL, NID_subject_alt_name, 0, value);
+	T_CHECK(ext != NULL);
+	T_CLEANUP(cleanup_extension, ext);
+	T_CHECK(X509_add_ext(cert, ext, -1) == 1);
+	T_EXPECT(!tls_peer_cert_uri_sans(conn, &names, &count));
+	T_EXPECT(!tls_peer_cert_uri_sans_foreach(conn, count_uri, &visited));
+	T_CHECK(X509_EXTENSION_set_critical(ext, 1) == 1);
+	T_CHECK(X509_add_ext(cert, ext, -1) == 1);
+	T_EXPECT(!tls_peer_cert_uri_sans(conn, &names, &count));
+	T_EXPECT(!tls_peer_cert_uri_sans_foreach(conn, count_uri, &visited));
+	T_EXPECT_EQ(visited, (size_t)0);
+	ERR_clear_error();
+}
+
 T_DECLARE_CASE(test_cert_connection_has_no_psk_label_owner)
 {
 	struct tls_context *const ctx = tls_ctx_new(TLS_client_method());
@@ -833,6 +947,8 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_io_retry_survives_notifier_input),
 	T_CASE(test_context_role_settings),
 	T_CASE(test_alpn_uses_one_backend_allocation),
+	T_CASE(test_alpn_offer_encoded_length_limit),
+	T_CASE(test_uri_san_decode_failure_is_not_absence),
 	T_CASE(test_psk_label_reuses_connection_storage),
 	T_CASE(test_cert_connection_has_no_psk_label_owner),
 	T_CASE(test_ec_curve_allowlist),

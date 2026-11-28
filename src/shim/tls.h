@@ -407,8 +407,8 @@ bool tls_peer_cert_der(
  * followed by the name bytes, so a single free(*out) releases everything.
  * @param[out] count Receives the number of entries; 0 when @p *out is NULL.
  * @return true on success, including the no-URI-name case; false when no peer
- * certificate is available, on allocation failure, or when any URI name
- * contains an embedded NUL.
+ * certificate is available, on extension-decoding or allocation failure, or
+ * when any URI name contains an embedded NUL.
  * @note An embedded NUL fails the whole call rather than truncating the name.
  * A conformant IA5String identity never contains one, and silently accepting
  * the prefix before it is the null-prefix certificate attack. Neither backend
@@ -424,8 +424,9 @@ bool tls_peer_cert_uri_sans(
  * @brief Visit the peer certificate's URI SANs synchronously without copying
  * their bytes. The spans are not NUL-terminated and live only in the callback.
  * The callback must not call another TLS operation or retain the span.
- * Visits every URI, including after a match; false means no peer certificate
- * or an embedded NUL in any URI, and invalidates all callback results.
+ * Visits every URI, including after a match; false means no peer certificate,
+ * extension-decoding failure, or an embedded NUL in any URI, and invalidates
+ * all callback results.
  * Returns true for a certificate with no URI SANs. NULL conn or fn is false.
  */
 typedef void (*tls_uri_san_fn)(void *ctx, const unsigned char *uri, size_t len);
