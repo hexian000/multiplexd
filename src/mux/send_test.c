@@ -2755,6 +2755,46 @@ T_DECLARE_CASE(test_send_stage_next_alternates_dgram_and_data)
 	T_EXPECT_EQ((uint_least64_t)sent_bytes, (uint_least64_t)12);
 }
 
+/* Capture only the paused-send diagnostic, preserving the explicit units. */
+static void
+stalled_log_writer(void *userdata, const unsigned char *buf, size_t len)
+{
+	char line[512];
+	const size_t n = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
+	memcpy(line, buf, n);
+	line[n] = '\0';
+	if (strstr(line, "send loop paused by session window:") != NULL) {
+		*(bool *)userdata =
+			strstr(line, "unacked_bytes=40000 limit_bytes=32768") !=
+			NULL;
+	}
+}
+
+T_DECLARE_CASE(test_stalled_send_diagnostic_compares_bytes)
+{
+	struct si_fixture fx;
+	if (si_setup(&fx) != 0) {
+		T_FATAL("si_setup failed");
+		return;
+	}
+	spies_reset();
+	fx.ss.unacked.stalled = true;
+	fx.ss.unacked.frames = 7;
+	fx.ss.unacked.bytes = 40000;
+	fx.ss.session_window = 2;
+	bool matched = false;
+	slog_setoutput(
+		SLOG_OUTPUT_WRITER, stalled_log_writer, (void *)&matched);
+	bool progress = false;
+	bool retransmitting = false;
+	bool stalled_ctrl_flushed = false;
+	(void)send_stage_next(
+		&fx.ss, &progress, &retransmitting, &stalled_ctrl_flushed);
+	slog_setoutput(SLOG_OUTPUT_DISCARD);
+	si_teardown(&fx);
+	T_EXPECT(matched);
+}
+
 /* Datagrams are never retained for resume, so the send-stall gate that holds
  * new stream payload does not hold them. */
 T_DECLARE_CASE(test_send_stage_next_dgram_bypasses_stall)
@@ -3241,6 +3281,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_send_dgram_queues_frame),
 	T_CASE(test_send_dgram_drops),
 	T_CASE(test_send_stage_next_alternates_dgram_and_data),
+	T_CASE(test_stalled_send_diagnostic_compares_bytes),
 	T_CASE(test_send_stage_next_dgram_bypasses_stall),
 	T_CASE(test_stalled_dgram_pump_flushes_ctrl_once_per_callback),
 	T_CASE(test_stalled_dgram_pump_rescans_after_transport_block),

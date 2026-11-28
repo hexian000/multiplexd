@@ -772,13 +772,13 @@ void mux_session_set_config(
 	ss->conf = *conf;
 	ss->auto_stream_window = (conf->stream_window <= 0);
 	ss->auto_session_window = (conf->session_window <= 0);
-	const uint_fast32_t initial_frames =
+	const uint_fast32_t initial_units =
 		MUX_INITIAL_SEND_WINDOW / MUX_WINDOW_UNIT;
 	/* auto window resets to the floor only on a manual->auto switch, else keeps
 	 * the learned value; manual mode uses the configured value verbatim. */
 	if (ss->auto_stream_window) {
 		if (!was_auto_stream_window) {
-			session_set_stream_window(ss, initial_frames);
+			session_set_stream_window(ss, initial_units);
 		}
 	} else {
 		session_set_stream_window(
@@ -787,8 +787,8 @@ void mux_session_set_config(
 	/* As above, but auto session_window additionally enforces the floor. */
 	if (ss->auto_session_window) {
 		if (!was_auto_session_window ||
-		    ss->session_window < initial_frames) {
-			ss->session_window = initial_frames;
+		    ss->session_window < initial_units) {
+			ss->session_window = initial_units;
 		}
 	} else {
 		ss->session_window = (uint_least32_t)conf->session_window;

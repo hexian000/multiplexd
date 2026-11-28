@@ -69,15 +69,21 @@ struct mux_stream_io {
  * it closes, before or after the peer's SYN|ACK.
  * @return true if the watcher is now bound and will deliver events; false if the
  * stream had already closed (a peer-triggerable race, e.g. a peer RST): the
- * binding is severed (w->stream cleared) and no event will ever fire, so the
- * caller must not keep waiting on @p w.
+ * binding is severed (w->stream cleared) and no event will fire for that case.
+ * A passive opener can also fail to send SYN|ACK: start then invokes an EV_READ
+ * callback synchronously to report the local abort, detaches the watcher, and
+ * returns false. Initialize all callback state before starting the watcher.
+ * After a false return the caller must not keep waiting on @p w.
  */
 bool mux_stream_io_start(struct ev_loop *loop, mux_stream_io *restrict w);
 
 /**
  * @brief Change the events a stream I/O watcher reports.
  * @note Before start, this sets the initial event mask. An active watcher
- * reports newly enabled events that are already ready.
+ * reports newly enabled events that are already ready. An empty mask pauses
+ * ordinary readiness only: peer RST and local abort still invoke EV_READ, and
+ * session teardown can queue EV_READ regardless of the mask. Keep callback
+ * state valid while paused.
  * @param loop Event loop.
  * @param[in] w Stream I/O watcher.
  * @param events New event mask (EV_READ | EV_WRITE).
@@ -91,7 +97,8 @@ void mux_stream_io_modify(
  * the stream (and the stream from the watcher), so the watcher cannot be
  * re-armed with mux_stream_io_start afterwards. The application still owns the
  * stream and must still mux_stream_close() it. To merely pause/resume delivery,
- * use mux_stream_io_modify(loop, w, 0) instead.
+ * use mux_stream_io_modify(loop, w, 0) instead; terminal notifications bypass
+ * that event mask.
  * @param loop Event loop.
  * @param[in] w Stream I/O watcher.
  */
@@ -125,10 +132,11 @@ int mux_stream_send(
  * no data is available.
  * @note After ECONNRESET the stream is closed but @p s stays valid until the
  * caller gives it up with mux_stream_close(), which it must still call.
- * @note In CLOSING (both FINs), the call that copies the last buffered bytes
- * retains @p s. A read with the buffer already empty returns EOF and releases
- * @p s. In CLOSE_WAIT (only the peer has sent FIN), EOF retains @p s for
- * mux_stream_shutdown() or mux_stream_close().
+ * @note A peer FIN ends only the receive direction. After the buffered bytes
+ * have been read, subsequent reads return EOF, including after the local FIN.
+ * The caller can send until it shuts down the write side. It retains @p s
+ * across EOF, write shutdown, and watcher detachment, and must call
+ * mux_stream_close() exactly once when finished.
  */
 int mux_stream_recv(
 	struct mux_stream *s, void *restrict buf, size_t *restrict len);
@@ -155,9 +163,9 @@ void mux_stream_shutdown(struct mux_stream *s);
  * @note The caller relinquishes @p s: it must not be used again, and in direct
  * mode mux_stream_recv() will not be called for it, so the library stops
  * deferring the stream's final transition to that call. A direct stream the
- * library closed (ECONNRESET), or an opened stream it closed before the
- * application attached it, is kept allocated until this call releases it, or
- * until mux_close() frees its session, whichever comes first.
+ * library closed (orderly EOF or ECONNRESET), or an opened stream it closed
+ * before the application attached it, stays allocated until this call or
+ * mux_close() frees its session, whichever comes first.
  * @note Also gives up a stream from mux_stream_open() that was never given a
  * mode (neither mux_stream_attach_fd() nor mux_stream_io_start()): it closes as
  * above.

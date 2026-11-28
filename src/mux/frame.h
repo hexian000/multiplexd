@@ -97,8 +97,9 @@
  * cycle (other PING/PONG payload lengths are also permitted). */
 #define MUX_PING_PAYLOAD_SIZE 8u
 
-/* Seconds a CLOSED stream stays in the stream table before being freed.
- * During this tombstone period late frames are answered with at most one RST. */
+/* Seconds of late-frame suppression after a stream enters CLOSED.
+ * During this tombstone period late frames are answered with at most one RST.
+ * Expiry schedules reclamation once the application has released the stream. */
 #define MUX_TOMBSTONE_PERIOD_S 10.0
 
 /* Minimum nanoseconds between outbound BDP probes in the steady-state (TRACK)

@@ -387,11 +387,9 @@ void mux_sched_drain_lp(struct mux_session *ss)
 
 		if (s->state == STREAM_CLOSED) {
 			if (mux_stream_app_held(s)) {
-				/* The application still holds this stream (closed
-				 * under it by a peer RST or local abort, before or
-				 * after it was attached); mux_stream_close() -- or,
-				 * for an unattached one, the attach it rejects --
-				 * re-wakes it once the application gives it up. */
+				/* The application still holds this closed stream.
+				 * An explicit close or a rejected late attach
+				 * will wake it again for cleanup. */
 				MUX_LOG_F(
 					DEBUG, ss,
 					"stream %" PRIuLEAST16
@@ -665,7 +663,8 @@ bool mux_sched_next_data(struct mux_session *ss)
  * header note) so sched_head's walk alone would skip it, delaying its
  * ACK/FIN until the next round even during a session stall, when
  * send_stage_next relies on this call to keep flowing regardless.
- * The 8-byte control frames pack into one staging entry.
+ * The 8-byte control frames pack into the staging tail while its capacity
+ * permits; allocation or record-size limits can require additional entries.
  * Never calls mux_stream_check_ack — ack_pending is set by the receive path and by
  * sched_coalesce_cb (which arms it for a stream with a pending grant). */
 void mux_sched_flush_ctrl(struct mux_session *ss)

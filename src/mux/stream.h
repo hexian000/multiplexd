@@ -61,12 +61,9 @@ struct mux_stream {
 	bool is_direct : 1;
 	/* Direct mode only (which a stream closed before it had a mode joins,
 	 * see is_direct): the application has relinquished the stream --
-	 * mux_stream_close() (close(fd) semantics), the end-of-stream return of
-	 * mux_stream_recv() that closes it, or an on_accept rejection -- so it
-	 * will never touch it again. The library must not free a direct stream
-	 * the application still holds: it defers the final CLOSED transition to
-	 * mux_stream_recv(), and a stream closed under the application (peer RST,
-	 * local abort) stays allocated past its tombstone until this is set.
+	 * mux_stream_close() (close(fd) semantics) or an on_accept rejection.
+	 * A stream still held after orderly EOF, peer RST, or local abort
+	 * stays allocated past its tombstone until the caller releases it.
 	 * Once set there is no owner left to drive the stream, so the close
 	 * paths complete it themselves. Distinct from direct.w_io == NULL, which
 	 * merely means the watcher is currently stopped and says nothing about
@@ -324,8 +321,8 @@ void mux_stream_recv_rst(struct mux_stream *s, uint_fast16_t status);
  * immediate teardown (caller responsible for prior RST/FIN actions). */
 void mux_stream_do_close(struct mux_stream *s);
 
-/* The application gives up a CLOSED stream (mux_stream_close() after a peer RST,
- * local abort, or session teardown): a stream it holds (mux_stream_app_held) is
+/* The application gives up a CLOSED stream after orderly EOF, peer RST,
+ * local abort, or session teardown. A stream it holds (mux_stream_app_held) is
  * kept allocated until then, so free it now if orphaned, else hand it to
  * lifecycle cleanup now, or at tombstone expiry if its tombstone lingers. */
 void mux_stream_do_release(struct mux_stream *s);

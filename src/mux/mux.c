@@ -314,18 +314,15 @@ int mux_stream_recv(
 	}
 
 	if (bytebuf_readable(s->recvbuf) == 0) {
-		if (s->state != STREAM_CLOSE_WAIT &&
-		    s->state != STREAM_CLOSING) {
+		if (s->state == STREAM_CLOSING) {
+			/* Both FINs were exchanged and the buffer is drained. Complete
+			 * the protocol close while the caller still owns the handle. */
+			mux_stream_do_close(s);
+		} else if (
+			s->state != STREAM_CLOSE_WAIT &&
+			s->state != STREAM_CLOSED) {
 			errno = EAGAIN;
 			return -1;
-		}
-		/* CLOSE_WAIT (peer FIN) or CLOSING (both FINs): return EOF below.
-		 * On CLOSING the recv buffer is drained, so close now (idempotent);
-		 * the caller must not use s after this return, so it is released
-		 * as if mux_stream_close() had been called. */
-		if (s->state == STREAM_CLOSING) {
-			s->user_closed = true;
-			mux_stream_do_close(s);
 		}
 		*len = 0;
 		return 0; /* EOF */

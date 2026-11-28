@@ -493,9 +493,12 @@ void mux_session_stats(
  * @param ss Target session.
  * @param[in] conf New config; copied before returning.
  *
- * Updates stream/session windows immediately, waking a window-stalled sender
- * when the enlarged session window permits progress. Switching either window
- * from manual to automatic resets it to the initial floor; the stream switch
+ * Updates the session send-window threshold immediately, waking a stalled
+ * sender when the enlarged threshold permits progress. A manual stream-window
+ * change updates the session default and its published statistic; subsequently
+ * created streams inherit it, while existing streams retain their receive
+ * windows. Switching either window from manual to automatic resets it to the
+ * initial floor; the stream switch
  * also seeds the estimator. Already-automatic windows retain learned values
  * (with the session floor enforced).
  *

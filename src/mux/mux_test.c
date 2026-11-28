@@ -1,9 +1,9 @@
 /* multiplexd (c) 2022-2026 He Xian <hexian000@outlook.com>
  * This code is licensed under MIT license (see LICENSE for details) */
 
-/* mux_test.c - integration tests for the mux protocol stack (no mocks).
- * Uses the public mux API; local proto_hello_build crafts raw hello bytes
- * for the raw-peer driver. */
+/* mux_test.c - integration tests for the mux protocol stack.
+ * Uses real peers through the public mux API, with deterministic fixture fault
+ * injection; local proto_hello_build crafts raw hello bytes for the raw peer. */
 
 #include "mux.h"
 
@@ -4521,6 +4521,35 @@ static const struct mux_callbacks g_raw_callbacks = {
 	.on_event = raw_on_event_cb,
 };
 
+/* Inject one setup syscall failure without changing the process descriptors. */
+static int raw_setup_fail_after = -1;
+static int raw_setup_fds[2];
+
+static bool raw_setup_fails(void)
+{
+	if (raw_setup_fail_after < 0) {
+		return false;
+	}
+	if (raw_setup_fail_after-- == 0) {
+		errno = EIO;
+		return true;
+	}
+	return false;
+}
+
+static int raw_setup_fcntl(const int fd, const int cmd, const int arg)
+{
+	return raw_setup_fails() ? -1 : fcntl(fd, cmd, arg);
+}
+
+static int raw_setup_timeout(const int fd, const int option)
+{
+	const struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+	return raw_setup_fails() ?
+		       -1 :
+		       setsockopt(fd, SOL_SOCKET, option, &tv, sizeof(tv));
+}
+
 /* raw_fixture_setup with the server session's lossymux offer (spec §5.2.3.3)
  * chosen by @p lossymux. */
 static int raw_fixture_setup_budget(
@@ -4541,22 +4570,22 @@ static int raw_fixture_setup_budget(
 		return -1;
 	}
 
-	/* fds[0] = server mux session socket (non-blocking for libev) */
-	{
-		const int flags = fcntl(fds[0], F_GETFL, 0);
-		if (flags >= 0) {
-			(void)fcntl(fds[0], F_SETFL, flags | O_NONBLOCK);
-		}
+	if (raw_setup_fail_after >= 0) {
+		raw_setup_fds[0] = fds[0];
+		raw_setup_fds[1] = fds[1];
 	}
-	/* fds[1] = raw test socket (blocking with a 2-second safety timeout on
-	 * both directions, so raw_write_all cannot block forever if the server
-	 * ever stops draining its receive buffer) */
-	{
-		const struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-		(void)setsockopt(
-			fds[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-		(void)setsockopt(
-			fds[1], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	/* libev requires a nonblocking server socket; synchronous raw I/O needs
+	 * safety timeouts in both directions. */
+	const int flags = raw_setup_fcntl(fds[0], F_GETFL, 0);
+	if (flags < 0 ||
+	    raw_setup_fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) < 0 ||
+	    raw_setup_timeout(fds[1], SO_RCVTIMEO) != 0 ||
+	    raw_setup_timeout(fds[1], SO_SNDTIMEO) != 0) {
+		(void)close(fds[0]);
+		(void)close(fds[1]);
+		ev_loop_destroy(fx->loop);
+		fx->loop = NULL;
+		return -1;
 	}
 	fx->raw_fd = fds[1];
 
@@ -4743,19 +4772,24 @@ static bool raw_discard_payload(const int fd, const uint_least16_t length)
 	return true;
 }
 
+static ssize_t (*raw_probe_recv)(int, void *, size_t, int) = recv;
+
 /* Returns 1 when raw_fd has incoming data, -1 on EOF/error, 0 otherwise. */
 static int raw_pred_data_available(void *ctx)
 {
 	const int fd = *(const int *)ctx;
 	unsigned char b;
-	const ssize_t nr = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+	ssize_t nr;
+	do {
+		nr = raw_probe_recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+	} while (nr < 0 && errno == EINTR);
 	if (nr > 0) {
 		return 1;
 	}
-	if (nr == 0) {
-		return -1; /* EOF */
+	if (nr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+		return 0;
 	}
-	return 0; /* EAGAIN / EINTR */
+	return -1; /* EOF or a failed probe */
 }
 
 /* Perform the hello exchange from the raw (client) side:
@@ -4807,6 +4841,66 @@ static bool raw_do_hello(struct raw_fixture *fx)
 	return raw_do_hello_ex(fx, false);
 }
 
+static bool raw_close_and_decline_cb(
+	void *data, const struct mux_session *ss, struct mux_stream *stream)
+{
+	(void)data;
+	(void)ss;
+	mux_stream_close(stream);
+	return false;
+}
+
+/* Closing inside on_accept already refuses the SYN; declining must not emit
+ * another reset for the same stream. */
+T_DECLARE_CASE(test_accept_close_and_decline_sends_one_reset)
+{
+	struct raw_fixture fx;
+	const struct mux_callbacks callbacks = {
+		.on_accept = raw_close_and_decline_cb,
+		.on_event = raw_on_event_cb,
+	};
+	if (raw_fixture_setup(&fx, &callbacks, &fx) != 0) {
+		T_FATAL("raw_fixture_setup failed");
+		return;
+	}
+	if (!raw_do_hello(&fx)) {
+		raw_fixture_teardown(&fx);
+		T_FATAL("hello exchange failed");
+		return;
+	}
+	const struct mux_header syn = {
+		.version = MUX_PROTOCOL_VERSION,
+		.flags = MUX_FLAG_SYN,
+		.stream_id = 1,
+	};
+	const bool sent = raw_send_frame(fx.raw_fd, &syn);
+	const int ready = raw_wait_until(
+		&fx, EOF_TIMEOUT_MS / 1000.0, raw_pred_data_available,
+		&fx.raw_fd);
+	struct mux_header reply = { 0 };
+	const bool read_ok =
+		ready == 0 && raw_read_frame_header(fx.raw_fd, &reply);
+	unsigned char extra;
+	const ssize_t next =
+		recv(fx.raw_fd, &extra, 1, MSG_PEEK | MSG_DONTWAIT);
+	const int next_errno = errno;
+	const bool idle =
+		fx.srv != NULL && table_size(fx.srv->sched.streams) ==
+					  fx.srv->sched.num_tombstones;
+	raw_fixture_teardown(&fx);
+
+	T_EXPECT(sent);
+	T_EXPECT_EQ(ready, 0);
+	T_EXPECT(read_ok);
+	T_EXPECT_EQ(reply.stream_id, 1);
+	T_EXPECT_EQ(reply.flags, MUX_FLAG_RST);
+	T_EXPECT_EQ(reply.extra, MUX_STATUS_REFUSED_STREAM);
+	T_EXPECT(
+		next == -1 &&
+		(next_errno == EAGAIN || next_errno == EWOULDBLOCK));
+	T_EXPECT(idle);
+}
+
 /* Interoperability test cases */
 
 /* I-1: non-SYN frame for an unknown stream.  A zero-length ACK is an ignorable
@@ -4845,7 +4939,8 @@ T_DECLARE_CASE(test_interop_i1_non_syn_unknown_stream)
 	 * reply.  Any bytes present are session-level ACKs on stream 0. */
 	int raw_fd = fx.raw_fd;
 	bool responses_ok = true;
-	while (raw_pred_data_available(&raw_fd) > 0) {
+	int available;
+	while ((available = raw_pred_data_available(&raw_fd)) > 0) {
 		struct mux_header resp;
 		if (!raw_read_frame_header(fx.raw_fd, &resp) ||
 		    resp.stream_id != 0 || (resp.flags & MUX_FLAG_ACK) == 0 ||
@@ -4855,6 +4950,7 @@ T_DECLARE_CASE(test_interop_i1_non_syn_unknown_stream)
 			break;
 		}
 	}
+	responses_ok = responses_ok && available == 0;
 	const bool srv_closed = fx.srv_closed;
 	/* ESTABLISHED payload from the hello exchange: positive setup latency. */
 	const int_least64_t connected_ns = fx.ev_connected_ns;
@@ -4925,7 +5021,9 @@ T_DECLARE_CASE(test_raw_control_memory_limit_and_reload)
 				table_size(fx.srv->sched.streams) == 0;
 			bool got_rst = false;
 			int raw_fd = fx.raw_fd;
-			while (raw_pred_data_available(&raw_fd) > 0) {
+			int available;
+			while ((available = raw_pred_data_available(&raw_fd)) >
+			       0) {
 				struct mux_header reply;
 				if (!raw_read_frame_header(raw_fd, &reply) ||
 				    !raw_discard_payload(raw_fd, reply.length)) {
@@ -4936,7 +5034,7 @@ T_DECLARE_CASE(test_raw_control_memory_limit_and_reload)
 					  (reply.stream_id == 1 &&
 					   (reply.flags & MUX_FLAG_RST) != 0);
 			}
-			replies_ok = replies_ok && got_rst;
+			replies_ok = replies_ok && got_rst && available == 0;
 		}
 	}
 	const bool closed = fx.srv_closed;
@@ -5052,16 +5150,98 @@ static bool raw_drain_available(const int fd)
 {
 	for (;;) {
 		unsigned char peek[MUX_FRAME_HEADER_SIZE];
-		const ssize_t nr =
-			recv(fd, peek, sizeof(peek), MSG_PEEK | MSG_DONTWAIT);
+		const ssize_t nr = raw_probe_recv(
+			fd, peek, sizeof(peek), MSG_PEEK | MSG_DONTWAIT);
+		if (nr < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return errno == EAGAIN || errno == EWOULDBLOCK;
+		}
+		if (nr == 0) {
+			return false;
+		}
 		if (nr < (ssize_t)MUX_FRAME_HEADER_SIZE) {
-			break;
+			return true;
 		}
 		if (!raw_drain_frame(fd)) {
 			return false;
 		}
 	}
-	return true;
+}
+
+static int raw_probe_calls;
+
+static ssize_t
+raw_interrupted_recv(const int fd, void *buf, const size_t len, const int flags)
+{
+	if (raw_probe_calls++ == 0) {
+		errno = EINTR;
+		return -1;
+	}
+	return recv(fd, buf, len, flags);
+}
+
+T_DECLARE_CASE(test_raw_probe_distinguishes_empty_data_eof_and_error)
+{
+	int fds[2];
+	T_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+	const int empty = raw_pred_data_available(&fds[0]);
+	const bool empty_drained = raw_drain_available(fds[0]);
+	const struct mux_header hdr = { .version = MUX_PROTOCOL_VERSION };
+	const bool sent = raw_send_frame(fds[1], &hdr);
+	raw_probe_calls = 0;
+	raw_probe_recv = raw_interrupted_recv;
+	const int ready = raw_pred_data_available(&fds[0]);
+	const bool probe_retried = raw_probe_calls == 2;
+	raw_probe_calls = 0;
+	const bool drained = raw_drain_available(fds[0]);
+	const bool drain_retried = raw_probe_calls >= 2;
+	raw_probe_recv = recv;
+	const int empty_again = raw_pred_data_available(&fds[0]);
+	(void)close(fds[1]);
+	const int eof = raw_pred_data_available(&fds[0]);
+	const bool eof_drained = raw_drain_available(fds[0]);
+	(void)close(fds[0]);
+	int invalid = -1;
+	const int error = raw_pred_data_available(&invalid);
+	const bool error_drained = raw_drain_available(invalid);
+	T_EXPECT_EQ(empty, 0);
+	T_EXPECT(empty_drained);
+	T_EXPECT(sent);
+	T_EXPECT_EQ(ready, 1);
+	T_EXPECT(probe_retried);
+	T_EXPECT(drain_retried);
+	T_EXPECT(drained);
+	T_EXPECT_EQ(empty_again, 0);
+	T_EXPECT_EQ(eof, -1);
+	T_EXPECT(!eof_drained);
+	T_EXPECT_EQ(error, -1);
+	T_EXPECT(!error_drained);
+}
+
+T_DECLARE_CASE(test_raw_setup_syscall_failures_release_resources)
+{
+	for (int step = 0; step < 4; step++) {
+		struct raw_fixture fx;
+		raw_setup_fail_after = step;
+		const int result =
+			raw_fixture_setup(&fx, &g_raw_callbacks, &fx);
+		raw_setup_fail_after = -1;
+		const bool released =
+			fx.loop == NULL && fx.srv == NULL && fx.raw_fd == -1;
+		const bool first_closed =
+			fcntl(raw_setup_fds[0], F_GETFD) == -1 &&
+			errno == EBADF;
+		const bool second_closed =
+			fcntl(raw_setup_fds[1], F_GETFD) == -1 &&
+			errno == EBADF;
+		raw_fixture_teardown(&fx);
+		T_EXPECT_EQ(result, -1);
+		T_EXPECT(released);
+		T_EXPECT(first_closed);
+		T_EXPECT(second_closed);
+	}
 }
 
 /* I-2: undefined flags in CLOSE_WAIT.  After the client FIN the server stream
@@ -5398,7 +5578,10 @@ T_DECLARE_CASE(test_interop_i6_fast_open_16384_recv)
 	bool synack_seen = false;
 	bool rst_seen = false;
 	bool frames_ok = true;
-	for (int i = 0; i < 16 && raw_pred_data_available(&raw_fd) > 0; i++) {
+	int available = 0;
+	for (int i = 0;
+	     i < 16 && (available = raw_pred_data_available(&raw_fd)) > 0;
+	     i++) {
 		struct mux_header hdr;
 		if (!raw_read_frame_header(sfx.base.raw_fd, &hdr) ||
 		    !raw_discard_payload(sfx.base.raw_fd, hdr.length)) {
@@ -5414,6 +5597,7 @@ T_DECLARE_CASE(test_interop_i6_fast_open_16384_recv)
 			synack_seen = true;
 		}
 	}
+	frames_ok = frames_ok && available >= 0;
 	const bool srv_closed = sfx.base.srv_closed;
 
 	/* Teardown first so a failing assert can't leak the fixture. */
@@ -11838,9 +12022,41 @@ static int pred_stream_closing(void *ptr)
 	return s->state == STREAM_CLOSING ? 1 : 0;
 }
 
+/* Advance lifecycle cleanup before reading EOF again. Check the live-stream
+ * count first so premature reclamation fails the test without a stale read. */
+static bool release_orderly_stream(
+	struct mux_test_fixture *fx, struct mux_stream *s,
+	const bool shutdown_session)
+{
+	if (fx->cli_num_streams != 1 || !ev_is_active(&s->w_tombstone)) {
+		return false;
+	}
+	ev_timer_stop(fx->loop, &s->w_tombstone);
+	ev_feed_event(fx->loop, &s->w_tombstone, EV_TIMER);
+	if (wait_until(
+		    fx, EOF_TIMEOUT_MS / 1000.0, pred_cli_tombstones_swept,
+		    fx) != 0 ||
+	    fx->cli_num_streams != 1) {
+		return false;
+	}
+	if (shutdown_session) {
+		mux_shutdown(fx->cli);
+		if (fx->cli_num_streams != 1) {
+			return false;
+		}
+	}
+	unsigned char byte;
+	size_t len = sizeof(byte);
+	const bool eof = mux_stream_recv(s, &byte, &len) == 0 && len == 0;
+	mux_stream_close(s);
+	const int cleanup = wait_until(
+		fx, EOF_TIMEOUT_MS / 1000.0, pred_cli_no_streams, fx);
+	return eof && cleanup == 0 && fx->cli_num_streams == 0;
+}
+
 /* Drive both FIN orders through paired sessions and public direct I/O. When
  * peer EOF arrives first, the echo reader half-closes from its EOF callback;
- * the local FIN must wake it again so terminal EOF releases the stream. */
+ * the local FIN must wake it again so the protocol close can complete. */
 T_DECLARE_SUBCASE(
 	direct_fin_completion, const bool peer_first, const size_t payload_len)
 {
@@ -11883,7 +12099,17 @@ T_DECLARE_SUBCASE(
 			&fx, EOF_TIMEOUT_MS / 1000.0, pred_stream_closing, s);
 		buffer_retained = closing == 0 && !s->user_closed &&
 				  bytebuf_readable(s->recvbuf) == payload_len;
-		mux_stream_io_modify(fx.loop, &cli->w_io, EV_READ);
+		/* A caller can detach before draining the buffered data and EOF. */
+		mux_stream_io_stop(fx.loop, &cli->w_io);
+		size_t len = cli->recv_cap;
+		if (closing == 0 &&
+		    mux_stream_recv(s, cli->recv_buf, &len) == 0) {
+			cli->recv_len = len;
+			len = cli->recv_cap;
+			cli->got_eof =
+				mux_stream_recv(s, cli->recv_buf, &len) == 0 &&
+				len == 0;
+		}
 	}
 	const int done = wait_until(
 		&fx, EOF_TIMEOUT_MS / 1000.0, pred_cli_no_active_streams, &fx);
@@ -11895,8 +12121,19 @@ T_DECLARE_SUBCASE(
 		received == payload_len &&
 		memcmp(cli->recv_buf, payload, payload_len) == 0;
 	const unsigned int stale_writes = fx.writes_after_shutdown;
+	const int peer_done =
+		wait_until(&fx, EOF_TIMEOUT_MS / 1000.0, pred_eof, srv);
+	const bool echo_delivered =
+		!peer_first ||
+		(srv->recv_len == payload_len &&
+		 memcmp(srv->recv_buf, payload, payload_len) == 0);
+
+	const bool retained_until_close =
+		done == 0 && release_orderly_stream(&fx, s, peer_first);
 	fixture_teardown(&fx);
 
+	T_EXPECT(peer_done == 0 && echo_delivered);
+	T_EXPECT(retained_until_close);
 	T_EXPECT_EQ(send_ret, 0);
 	T_EXPECT_EQ(sent, payload_len);
 	T_EXPECT_EQ(done, 0);
@@ -11908,7 +12145,7 @@ T_DECLARE_SUBCASE(
 	T_EXPECT_EQ(stale_writes, 0u);
 }
 
-T_DECLARE_CASE(test_direct_fin_completion_both_orders)
+T_DECLARE_CASE(test_direct_fin_completion_retains_handle_both_orders)
 {
 	T_CALL_SUBCASE(direct_fin_completion, true, 0);
 	T_CALL_SUBCASE(direct_fin_completion, false, 0);
@@ -12043,6 +12280,8 @@ T_DECLARE_CASE(test_mux_set_callbacks_replaces_callback_table)
 }
 
 static const struct testing_suite suite[] = {
+	T_CASE(test_raw_probe_distinguishes_empty_data_eof_and_error),
+	T_CASE(test_raw_setup_syscall_failures_release_resources),
 	T_CASE(test_receive_retains_window_beside_maximum_partial_frame),
 	T_CASE(test_establish),
 	T_CASE(test_send_recv_small),
@@ -12068,6 +12307,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_io_start_after_synack),
 	T_CASE(test_close_before_attach_completes),
 	T_CASE(test_close_before_start_refuses_accepted),
+	T_CASE(test_accept_close_and_decline_sends_one_reset),
 	T_CASE(test_shutdown_graceful),
 	T_CASE(test_shutdown_keeps_held_direct_stream),
 	T_CASE(test_drain_rst_keeps_held_direct_stream),
@@ -12157,7 +12397,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_mux_stream_io_modify_delivers_ready_conditions),
 	T_CASE(test_mux_stream_io_modify_removed_bit_clears_pending),
 	T_CASE(test_mux_stream_shutdown_ends_direct_writability),
-	T_CASE(test_direct_fin_completion_both_orders),
+	T_CASE(test_direct_fin_completion_retains_handle_both_orders),
 	T_CASE(test_mux_transport_discard_closes_fd),
 	T_CASE(test_mux_transport_reattach_undoes_detach),
 	T_CASE(test_mux_set_callbacks_replaces_callback_table),

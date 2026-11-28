@@ -1262,8 +1262,8 @@ T_DECLARE_CASE(test_stream_mark_fin_sent_closes_user_closed_direct_stream)
 	T_EXPECT_EQ(closed_state, (enum stream_state)STREAM_CLOSED);
 }
 
-/* Local FIN after a consumed peer EOF must re-notify the reader, while the
- * stream remains application-owned until that reader observes terminal EOF. */
+/* A local FIN after a consumed peer EOF must re-notify the reader so the
+ * receive operation can complete the protocol close. */
 T_DECLARE_CASE(test_stream_mark_fin_sent_notifies_owned_direct_reader)
 {
 	struct stream_fixture fx;

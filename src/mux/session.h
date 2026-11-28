@@ -337,18 +337,18 @@ session_connect_failed_data(const struct mux_session *restrict ss)
 
 /* Set the local per-stream receive window and publish its mirror. */
 static inline void session_set_stream_window(
-	struct mux_session *restrict ss, const uint_least32_t frames)
+	struct mux_session *restrict ss, const uint_least32_t units)
 {
-	ss->stream_window = frames;
-	PUB_STORE(ss->_pub_stream_window, (size_t)frames);
+	ss->stream_window = units;
+	PUB_STORE(ss->_pub_stream_window, (size_t)units);
 }
 
 /* Set the peer's advertised per-stream window and publish its mirror. */
 static inline void session_set_peer_stream_window(
-	struct mux_session *restrict ss, const uint_least32_t frames)
+	struct mux_session *restrict ss, const uint_least32_t units)
 {
-	ss->peer_stream_window = frames;
-	PUB_STORE(ss->_pub_peer_stream_window, (size_t)frames);
+	ss->peer_stream_window = units;
+	PUB_STORE(ss->_pub_peer_stream_window, (size_t)units);
 }
 
 /* Publish the estimator's rtt/bdp gauges to their mirrors; call after any

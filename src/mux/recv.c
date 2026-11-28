@@ -533,7 +533,7 @@ static void dispatch_no_stream(
 			(uint_fast32_t)hdr->extra * MUX_WINDOW_UNIT;
 		s->send_window = MUX_DEFAULT_SEND_WINDOW + extra_bytes;
 		/* Derive peer_stream_window from extra, unconditionally so a shrinking
-		 * peer window is tracked; +1 for the initial default window's frame. */
+		 * peer window is tracked; +1 for the initial default window's credit unit. */
 		session_set_peer_stream_window(
 			ss, (uint_least32_t)hdr->extra + 1u);
 		if (ss->auto_session_window) {
@@ -580,16 +580,16 @@ static void dispatch_no_stream(
 		if (!accepted) {
 			MUX_LOG_F(
 				DEBUG, ss,
-				"stream %" PRIuFAST16
-				" rejected by on_accept, sending RST",
+				"stream %" PRIuFAST16 " rejected by on_accept",
 				stream_id);
-			/* Latch from the enqueue result so an OOM'd reject RST
-			 * stays retryable (the late-frame handler re-sends it),
-			 * and mark aborted so the rejected stream is still counted
-			 * failed even when rst_sent stays false on OOM. */
-			s->rst_sent = mux_session_send_ctrl(
-				ss, stream_id, MUX_FLAG_RST,
-				MUX_STATUS_REFUSED_STREAM);
+			/* Preserve a reset already queued by the callback. Latch from
+			 * the enqueue result so a failed attempt stays retryable, and
+			 * mark aborted even if the reset cannot be queued. */
+			if (!s->rst_sent) {
+				s->rst_sent = mux_session_send_ctrl(
+					ss, stream_id, MUX_FLAG_RST,
+					MUX_STATUS_REFUSED_STREAM);
+			}
 			s->aborted = true;
 			/* Rejecting relinquishes the stream even when the callback
 			 * started direct I/O on it first. */
@@ -600,7 +600,7 @@ static void dispatch_no_stream(
 			bytebuf_consume(ss->wire.recvbuf, frame_size);
 			return;
 		}
-		/* SYN-ACK will be sent once local connection is established */
+		/* Attaching a socket or direct watcher sends SYN|ACK. */
 		process_syn_payload(ss, s, hdr, frame_size);
 		return;
 	}
@@ -1034,29 +1034,29 @@ static bool update_stream_window_cb(
 	return true;
 }
 
-/* Ceiling of window_bytes in MUX_WINDOW_UNIT frames, floored at the configured
+/* Ceiling of window_bytes in MUX_WINDOW_UNIT credit units, floored at the configured
  * initial send window; shared by the stream- and session-window updates. */
-static uint_least32_t window_frames_floor(const size_t window_bytes)
+static uint_least32_t window_units_floor(const size_t window_bytes)
 {
-	const uint_least32_t initial_frames =
+	const uint_least32_t initial_units =
 		MUX_INITIAL_SEND_WINDOW / MUX_WINDOW_UNIT;
-	const size_t target_frames =
+	const size_t target_units =
 		(window_bytes + MUX_WINDOW_UNIT - 1) / MUX_WINDOW_UNIT;
-	return (uint_least32_t)MAX(target_frames, (size_t)initial_frames);
+	return (uint_least32_t)MAX(target_units, (size_t)initial_units);
 }
 
 static void session_update_stream_window(
 	struct mux_session *restrict ss, const size_t window_bytes)
 {
-	const uint_least32_t frames = window_frames_floor(window_bytes);
+	const uint_least32_t units = window_units_floor(window_bytes);
 
-	if (ss->stream_window == frames) {
+	if (ss->stream_window == units) {
 		return;
 	}
 	const uint_least32_t old_stream = ss->stream_window;
-	session_set_stream_window(ss, frames);
-	if (frames > old_stream && ss->sched.streams != NULL) {
-		uint_fast32_t w = (uint_fast32_t)frames * MUX_WINDOW_UNIT;
+	session_set_stream_window(ss, units);
+	if (units > old_stream && ss->sched.streams != NULL) {
+		uint_fast32_t w = (uint_fast32_t)units * MUX_WINDOW_UNIT;
 		table_iterate(ss->sched.streams, update_stream_window_cb, &w);
 	}
 	/* On shrink: each stream lazily syncs recv_window down in
@@ -1098,8 +1098,8 @@ void mux_session_recv_pong(
 void mux_session_update_session_window(
 	struct mux_session *restrict ss, const size_t window_bytes)
 {
-	const uint_least32_t frames = window_frames_floor(window_bytes);
-	const uint_least32_t new_window = MAX(ss->peer_stream_window, frames);
+	const uint_least32_t units = window_units_floor(window_bytes);
+	const uint_least32_t new_window = MAX(ss->peer_stream_window, units);
 	if (ss->session_window == new_window) {
 		return;
 	}

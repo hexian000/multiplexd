@@ -811,16 +811,13 @@ void mux_stream_orphan(struct mux_stream *s)
 	 * list, so this only stops the tombstone timer. */
 	stream_stop(s);
 	stream_release_buffers(s);
+	/* Preserve the receive result of a stream that already closed. */
 	if (s->state != STREAM_CLOSED) {
 		/* Implicitly aborted with its session (spec §5.6): reported like a
 		 * local abort, and no RST goes on the wire. */
 		s->aborted = true;
 		stream_set_state(s, STREAM_CLOSED);
 	}
-	/* A CLOSED stream the application still holds ended in a reset (peer
-	 * RST or local abort): any other close either sets user_closed or needs
-	 * an attached socket. */
-	ASSERT(s->rst_received || s->aborted);
 	s->sched_queue = SCHED_QUEUE_NONE;
 	s->next = NULL;
 	s->orphaned = true;

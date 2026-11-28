@@ -269,9 +269,10 @@ static enum send_stage send_stage_next(
 	if (ss->unacked.stalled) {
 		MUX_LOG_F(
 			DEBUG, ss,
-			"send loop paused by session window: unacked=%zu"
-			" limit=%" PRIuLEAST32 " ready=%d",
-			ss->unacked.frames, ss->session_window,
+			"send loop paused by session window: unacked_bytes=%zu"
+			" limit_bytes=%zu ready=%d",
+			ss->unacked.bytes,
+			(size_t)ss->session_window * MUX_WINDOW_UNIT,
 			ss->sched.sched_head != NULL);
 		/* No receive/coalescing callback can add controls during this
 		 * pump. Keep draining datagrams without rescanning ready streams. */
@@ -948,9 +949,10 @@ static void discard_stream_frames_from(
 	}
 }
 
-/* Strip a reset stream's still-queued frames from both egress lists so its
- * stale data cannot arrive ahead of the RST. Walks wire.oobbuf too, where
- * mux_session_send_ctrl parks real-stream control frames during resume replay. */
+/* Strip a reset stream's eligible non-RST sub-frames from both egress lists.
+ * Partially written entries, TLS writes in progress, and the replay copy must
+ * finish intact. Walks wire.oobbuf too, where mux_session_send_ctrl parks
+ * real-stream control frames during resume replay. */
 void mux_session_discard_stream_frames(
 	struct mux_session *restrict ss, const uint_fast16_t stream_id)
 {

@@ -1601,6 +1601,57 @@ T_DECLARE_CASE(test_dispatch_no_stream_accept_rejects)
 	T_EXPECT_EQ(g.stream_close_calls, 1);
 }
 
+/* Model an accept callback that already attempted its own terminal reset. */
+static bool accept_reset_reject_cb(
+	void *data, const struct mux_session *ss, struct mux_stream *s)
+{
+	(void)ss;
+	const bool queued = *(const bool *)data;
+	s->rst_sent = queued;
+	s->aborted = true;
+	s->is_direct = true;
+	s->state = STREAM_CLOSED;
+	return false;
+}
+
+T_DECLARE_SUBCASE(accept_preserves_reset, const bool queued, const bool retry_ok)
+{
+	static struct recv_fixture fx;
+	T_CHECK(rf_setup(&fx) == 0);
+	T_CLEANUP(rf_cleanup, &fx);
+	fx.ss.accepted = true;
+	fx.ss.callbacks.on_accept = accept_reset_reject_cb;
+	bool reset_queued = queued;
+	fx.ss.userdata = &reset_queued;
+	struct mux_stream stream = make_stream(3, STREAM_SYN_RECEIVED);
+	g.stream_new_ret = &stream;
+	g.send_ctrl_ret = retry_ok;
+	const struct mux_header hdr = {
+		.version = MUX_PROTOCOL_VERSION,
+		.flags = MUX_FLAG_SYN,
+		.stream_id = 3,
+	};
+	push_frame(&fx, &hdr);
+	dispatch_no_stream(&fx.ss, &hdr);
+	const size_t remaining = bytebuf_readable(fx.ss.wire.recvbuf);
+	rf_teardown(&fx);
+
+	T_EXPECT_EQ(g.send_ctrl_calls, queued ? 0 : 1);
+	T_EXPECT_EQ(stream.rst_sent, queued || retry_ok);
+	T_EXPECT(stream.aborted);
+	T_EXPECT(stream.user_closed);
+	T_EXPECT_EQ(g.stream_close_calls, 1);
+	T_EXPECT_EQ(remaining, (size_t)0);
+}
+
+T_DECLARE_CASE(test_accept_rejection_preserves_reset)
+{
+	T_CALL_SUBCASE(accept_preserves_reset, true, true);
+	T_CALL_SUBCASE(accept_preserves_reset, true, false);
+	T_CALL_SUBCASE(accept_preserves_reset, false, true);
+	T_CALL_SUBCASE(accept_preserves_reset, false, false);
+}
+
 struct accept_cancellation {
 	struct mux_session *ss;
 	bool accepted;
@@ -3482,6 +3533,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_dispatch_no_stream_max_streams_refuses),
 	T_CASE(test_dispatch_no_stream_accept_null_refuses),
 	T_CASE(test_dispatch_no_stream_accept_rejects),
+	T_CASE(test_accept_rejection_preserves_reset),
 	T_CASE(test_dispatch_no_stream_accept_cancels_dispatch),
 	T_CASE(test_dispatch_no_stream_accept_ok),
 	T_CASE(test_push_payload_feeds_estimator_in_auto_mode),

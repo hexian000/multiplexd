@@ -67,13 +67,15 @@ bool mux_session_send_dgram(
  * transport that is going away, since datagrams never replay. */
 void mux_session_drop_dgrams(struct mux_session *restrict ss);
 
-/* Emit a session-level ACK for all unacknowledged non-stream-0 frames.
- * Caller must ensure unreported != 0. */
+/* Emit a session-level ACK for up to UINT16_MAX unreported non-stream-0
+ * frames. Any remainder stays unreported for a later call; allocation failure
+ * leaves the count unchanged. Caller must ensure unreported != 0. */
 void mux_session_emit_ack(struct mux_session *restrict ss);
 
-/* Remove all unsent non-RST frames for stream_id from the session send buffer.
- * Must be called before sending a new RST so stale frames do not arrive ahead
- * of the RST. */
+/* Remove eligible unsent non-RST sub-frames for stream_id from both the send
+ * and OOB queues. Preserve partially written entries, TLS writes in progress,
+ * and the in-flight replay copy intact. Call before enqueuing a new RST; these
+ * preserved entries may still carry stream data ahead of it. */
 void mux_session_discard_stream_frames(
 	struct mux_session *restrict ss, uint_fast16_t stream_id);
 

@@ -125,8 +125,9 @@ void mux_sched_delay(
 bool mux_sched_next_data(struct mux_session *ss);
 
 /* Emit pending per-stream ACK/FIN control headers for all DRR-queued streams,
- * packed into a single sendbuf staging entry.  Safe to call regardless of
- * send_stalled. */
+ * packing into the sendbuf staging tail while capacity permits. Allocation
+ * or record-size limits can require additional entries. Safe to call regardless
+ * of send_stalled. */
 void mux_sched_flush_ctrl(struct mux_session *ss);
 
 /* Arm the coalescing timer if it is not already active.  Called when a
