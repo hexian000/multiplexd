@@ -5941,6 +5941,89 @@ T_DECLARE_CASE(test_server_resume_keeps_same_identity)
 	T_CALL_SUBCASE(check_resume_identity, "alice");
 }
 
+struct removed_tunnel_wait {
+	struct server *srv;
+	struct tunnel *t;
+};
+
+static int tunnel_removed_predicate(void *data)
+{
+	const struct removed_tunnel_wait *const ctx = data;
+	return !table_find(ctx->srv->live_tunnels, ctx->t, NULL);
+}
+
+T_DECLARE_CASE(test_server_close_uses_registered_identity_slot)
+{
+	for (int scenario = 0; scenario < 3; scenario++) {
+		struct test_fixture fx = {
+			.loop = ev_loop_new(EVFLAG_AUTO),
+			.backend_a = { .listen_fd = -1 },
+			.backend_b = { .listen_fd = -1 },
+			.udp_echo_a = { .fd = -1 },
+			.udp_echo_b = { .fd = -1 },
+		};
+		if (fx.loop == NULL) {
+			T_FATAL("ev_loop_new failed");
+		}
+		fx.conf_a = make_config(NULL, NULL, NULL, NULL);
+		if (fx.conf_a == NULL ||
+		    !build_identity_dialer_conf(fx.conf_a, "127.0.0.1:1")) {
+			FIXTURE_FATAL(&fx, "dialer configuration failed");
+		}
+		fx.srv_a = server_new(fx.loop, fx.conf_a);
+		if (fx.srv_a == NULL || !server_start(fx.srv_a)) {
+			FIXTURE_FATAL(&fx, "server start failed");
+		}
+		struct server *const srv = fx.srv_a;
+		struct tunnel *const t = srv->identity_tunnels[0];
+		struct tunnel **const slots = (struct tunnel **)realloc(
+			(void *)srv->identity_tunnels, 3 * sizeof(*slots));
+		if (slots == NULL) {
+			FIXTURE_FATAL(&fx, "slot allocation failed");
+		}
+		srv->identity_tunnels = slots;
+		srv->num_identity_tunnels = 3;
+		slots[0] = NULL;
+		slots[1] = NULL;
+		slots[2] = NULL;
+		void *elem = NULL;
+		if (!table_find(srv->live_tunnels, t, &elem)) {
+			FIXTURE_FATAL(&fx, "tunnel registration missing");
+		}
+		((struct server_tunnel *)elem)->identity_slot = 2;
+		/* The third scenario stands for a slot now held by another owner. */
+		struct tunnel *const replacement =
+			scenario == 2 ? ol_make_tunnel(srv) : NULL;
+		if (scenario == 2 && replacement == NULL) {
+			FIXTURE_FATAL(
+				&fx, "replacement tunnel allocation failed");
+		}
+		slots[2] = scenario == 0 ? t :
+			   scenario == 1 ? NULL :
+					   replacement;
+		/* Only the recorded slot may be read; earlier slots can be numerous. */
+#ifdef ASAN_POISON_MEMORY_REGION
+		ASAN_POISON_MEMORY_REGION(slots, 2 * sizeof(*slots));
+#endif
+		tunnel_shutdown(t);
+		struct removed_tunnel_wait ctx = { .srv = srv, .t = t };
+		const int removed =
+			wait_until(&fx, 1.0, tunnel_removed_predicate, &ctx);
+#ifdef ASAN_UNPOISON_MEMORY_REGION
+		ASAN_UNPOISON_MEMORY_REGION(slots, 2 * sizeof(*slots));
+#endif
+		const bool correct =
+			slots[2] == (scenario == 2 ? replacement : NULL);
+		slots[2] = NULL;
+		if (replacement != NULL) {
+			tunnel_close(replacement);
+		}
+		fixture_teardown(&fx);
+		T_EXPECT_EQ(removed, 0);
+		T_EXPECT(correct);
+	}
+}
+
 /* Regression: once an identity.mux_connect slot is freed -- e.g. a draining
  * orphan that had shadowed a reconfigured target finally closes -- maintenance_cb
  * must re-dial the slot from the current config instead of leaving it empty until
@@ -8574,6 +8657,78 @@ log_capture_write(void *ud, const unsigned char *buf, const size_t len)
 	cap->buf[cap->len] = '\0';
 }
 
+/* All listener roles must announce the kernel-assigned endpoint. */
+static bool
+bound_notices_match(const struct server *srv, const struct log_capture *cap)
+{
+	void *elem = NULL;
+	if (!table_find(srv->identities, "peer1", &elem)) {
+		return false;
+	}
+	const struct identity_listener *const peer = elem;
+	const struct listener *listeners[] = { &srv->local_listener,
+					       &srv->mux_listener,
+					       &srv->api_listener,
+					       &peer->listener };
+	for (size_t i = 0; i < ARRAY_SIZE(listeners); i++) {
+		union sockaddr_max bound;
+		if (!listener_get_addr(listeners[i], &bound)) {
+			return false;
+		}
+		char addr[64], notice[96];
+		(void)sa_format(addr, sizeof(addr), &bound.sa);
+		(void)snprintf(
+			notice, sizeof(notice), "listening on %s (", addr);
+		if (get_listener_port(listeners[i]) <= 0 ||
+		    strstr(cap->buf, notice) == NULL) {
+			return false;
+		}
+	}
+	return !cap->overflow;
+}
+
+T_DECLARE_CASE(test_server_ephemeral_bind_notices)
+{
+	struct ev_loop *const loop = ev_loop_new(EVFLAG_AUTO);
+	T_CHECK(loop != NULL);
+	struct config *const conf = make_identity_peers_config(1);
+	T_CHECK(conf != NULL);
+	conf->listen = strdup("127.0.0.1:0");
+	conf->api_listen = strdup("127.0.0.1:0");
+	T_CHECK(conf->listen != NULL && conf->api_listen != NULL);
+	struct config *const reload = make_identity_peers_config(1);
+	T_CHECK(reload != NULL);
+	free(reload->mux_listen);
+	free(reload->identity.peers[0].listen);
+	reload->listen = strdup("0.0.0.0:0");
+	reload->mux_listen = strdup("0.0.0.0:0");
+	reload->api_listen = strdup("0.0.0.0:0");
+	reload->identity.peers[0].listen = strdup("0.0.0.0:0");
+	reload->loglevel = LOG_LEVEL_NOTICE;
+	T_CHECK(reload->listen != NULL && reload->mux_listen != NULL &&
+		reload->api_listen != NULL &&
+		reload->identity.peers[0].listen != NULL);
+	struct server *const srv = server_new(loop, conf);
+	T_CHECK(srv != NULL);
+	struct log_capture cap = { 0 };
+	slog_setoutput(SLOG_OUTPUT_WRITER, log_capture_write, &cap);
+	slog_setlevel(LOG_LEVEL_NOTICE);
+	const bool started = server_start(srv);
+	const bool startup_notices = started && bound_notices_match(srv, &cap);
+	cap = (struct log_capture){ 0 };
+	const bool applied = server_apply_config(srv, reload);
+	const bool reload_notices = applied && bound_notices_match(srv, &cap);
+	struct config *const retained = srv->conf;
+	slog_setlevel(LOG_LEVEL_SILENCE);
+	slog_setoutput(SLOG_OUTPUT_DISCARD);
+	server_stop(srv);
+	server_free(srv);
+	conf_free(retained);
+	ev_loop_destroy(loop);
+	T_EXPECT(startup_notices);
+	T_EXPECT(reload_notices);
+}
+
 #if WITH_TLS
 #ifdef SERVER_TEST_WRAP_SYMBOLS
 T_DECLARE_CASE(test_server_psk_label_index_comparisons)
@@ -9105,6 +9260,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_udp_echo_stop_closes_only_active_socket),
 	T_CASE(test_shared_port_skips_udp_only_collision),
 	T_CASE(test_server_apply_config_honors_cli_loglevel_override),
+	T_CASE(test_server_ephemeral_bind_notices),
 	T_CASE(test_server_offline_listeners_idle_timeout_scoped_to_mux_connect),
 	T_CASE(test_server_offline_listeners_identity_branch),
 	T_CASE(test_server_offline_respects_outbound_precedence),
@@ -9159,6 +9315,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_server_psk_table_outlives_live_tls_context),
 #endif
 	T_CASE(test_server_maintenance_redials_emptied_identity_slot),
+	T_CASE(test_server_close_uses_registered_identity_slot),
 #ifdef SERVER_TEST_WRAP_SYMBOLS
 	T_CASE(test_server_maintenance_retries_identity_array_growth),
 #endif

@@ -426,6 +426,21 @@ static bool server_tunnel_is_registered(
 	return table_find(srv->live_tunnels, t, NULL);
 }
 
+/* A configured dial-out slot is non-owning and may already have been replaced
+ * by reload. Clear only the slot still pointing at this registered tunnel. */
+static void server_clear_identity_slot(struct server *s, const struct tunnel *t)
+{
+	void *elem;
+	if (table_find(s->live_tunnels, t, &elem)) {
+		const struct server_tunnel *const owned = elem;
+		const size_t slot = owned->identity_slot;
+		if (slot < s->num_identity_tunnels &&
+		    s->identity_tunnels[slot] == t) {
+			s->identity_tunnels[slot] = NULL;
+		}
+	}
+}
+
 /* Stop sl's listener and close every tunnel in its pool, then free it.
  * Used by a config reload on every listener that leaves the identity table:
  * a peer the new config removed, whose pooled sessions are closed at once
@@ -466,12 +481,7 @@ static void identity_listener_discard(
 		} else if (t == srv->mux_tunnel) {
 			srv->mux_tunnel = NULL;
 		}
-		for (size_t i = 0; i < srv->num_identity_tunnels; i++) {
-			if (srv->identity_tunnels[i] == t) {
-				srv->identity_tunnels[i] = NULL;
-				break;
-			}
-		}
+		server_clear_identity_slot(srv, t);
 		server_close_and_fold(srv, t);
 	}
 	free((void *)sl->tunnels);
@@ -688,12 +698,7 @@ server_remove_and_close_tunnel(struct server *srv, struct tunnel *restrict t)
 	 * rescans from scratch after each call and would otherwise find t again
 	 * through a pool this missed, closing an already-freed tunnel. */
 	identity_pools_remove_except(srv, t, NULL);
-	for (size_t i = 0; i < srv->num_identity_tunnels; i++) {
-		if (srv->identity_tunnels[i] == t) {
-			srv->identity_tunnels[i] = NULL;
-			break;
-		}
-	}
+	server_clear_identity_slot(srv, t);
 	server_close_and_fold(srv, t);
 }
 
@@ -1846,7 +1851,12 @@ static void server_commit_listener(
 	prepared->fd = -1;
 	if (LOGLEVEL(NOTICE)) {
 		char str[64];
-		(void)sa_format(str, sizeof(str), &prepared->sa.sa);
+		union sockaddr_max bound;
+		if (!listener_get_addr(listener, &bound)) {
+			LOGE("failed to read bound listener address");
+			return;
+		}
+		(void)sa_format(str, sizeof(str), &bound.sa);
 		LOGN_F("listening on %s (%s)", str, kind);
 	}
 }
@@ -1890,7 +1900,12 @@ static bool identity_bind_and_log(
 	}
 	if (LOGLEVEL(NOTICE)) {
 		char str[64];
-		(void)sa_format(str, sizeof(str), &addr->sa);
+		union sockaddr_max bound;
+		if (!listener_get_addr(&sl->listener, &bound)) {
+			LOGE("failed to read bound identity listener address");
+			return true;
+		}
+		(void)sa_format(str, sizeof(str), &bound.sa);
 		LOGN_F("identity \"%s\" listening on %s (TCP)", esc, str);
 	}
 	return true;
