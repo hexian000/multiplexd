@@ -57,6 +57,37 @@
 #ifdef SERVER_TEST_WRAP_SYMBOLS
 /* Fail only growth of the armed array, once. Tunnel-thread allocations cannot
  * consume this injection, and the cleanup prevents it reaching a later case. */
+static _Thread_local bool fake_clocks;
+static _Thread_local bool fail_boot_clock;
+static _Thread_local bool fail_wall_clock;
+static _Thread_local time_t fake_mono_seconds;
+static _Thread_local time_t fake_elapsed_seconds;
+int test_real_clock_gettime(clockid_t id, struct timespec *ts) __asm__(
+	"__real_clock_gettime");
+int test_wrap_clock_gettime(clockid_t id, struct timespec *ts) __asm__(
+	"__wrap_clock_gettime");
+
+int test_wrap_clock_gettime(clockid_t id, struct timespec *ts)
+{
+	if (fake_clocks) {
+		if ((id == CLOCK_BOOTTIME && fail_boot_clock) ||
+		    (id == CLOCK_REALTIME && fail_wall_clock)) {
+			errno = EINVAL;
+			return -1;
+		}
+		if (id == CLOCK_MONOTONIC || id == CLOCK_BOOTTIME ||
+		    id == CLOCK_REALTIME) {
+			*ts = (struct timespec){
+				.tv_sec = id == CLOCK_MONOTONIC ?
+						  fake_mono_seconds :
+						  fake_elapsed_seconds
+			};
+			return 0;
+		}
+	}
+	return test_real_clock_gettime(id, ts);
+}
+
 static atomic_uintptr_t fail_realloc_ptr;
 static const struct server *fail_stats_server;
 static bool fail_peer_strdup;
@@ -8657,6 +8688,60 @@ log_capture_write(void *ud, const unsigned char *buf, const size_t len)
 	cap->buf[cap->len] = '\0';
 }
 
+#ifdef SERVER_TEST_WRAP_SYMBOLS
+/* Drive the real start and check watcher with failed and cross-epoch samples. */
+T_DECLARE_CASE(test_server_suspend_clock_reinitializes)
+{
+	for (int scenario = 0; scenario < 3; scenario++) {
+		struct ev_loop *const loop = ev_loop_new(EVFLAG_AUTO);
+		T_CHECK(loop != NULL);
+		struct config *const conf = make_config(NULL, NULL, NULL, NULL);
+		T_CHECK(conf != NULL);
+		struct server *const srv = server_new(loop, conf);
+		T_CHECK(srv != NULL);
+		struct log_capture cap = { 0 };
+		slog_setoutput(SLOG_OUTPUT_WRITER, log_capture_write, &cap);
+		slog_setlevel(LOG_LEVEL_WARNING);
+		fake_clocks = true;
+		fail_boot_clock = scenario == 0;
+		fail_wall_clock = scenario == 0;
+		fake_mono_seconds = 100;
+		fake_elapsed_seconds = 1000;
+		const bool started = server_start(srv);
+		if (scenario == 2) {
+			fail_boot_clock = true;
+			fail_wall_clock = true;
+			srv->last_check_at = 0;
+			ev_invoke(loop, &srv->w_suspend, EV_CHECK);
+		}
+		fail_boot_clock = true;
+		fail_wall_clock = false;
+		fake_mono_seconds++;
+		fake_elapsed_seconds = 100000;
+		srv->last_check_at = 0;
+		ev_invoke(loop, &srv->w_suspend, EV_CHECK);
+		const bool false_suspend =
+			strstr(cap.buf, "system suspend") != NULL;
+		fake_mono_seconds++;
+		fake_elapsed_seconds += 3601;
+		srv->last_check_at = 0;
+		ev_invoke(loop, &srv->w_suspend, EV_CHECK);
+		const bool real_suspend =
+			strstr(cap.buf, "system suspend of 3600s") != NULL;
+		fake_clocks = false;
+		slog_setlevel(LOG_LEVEL_SILENCE);
+		slog_setoutput(SLOG_OUTPUT_DISCARD);
+		server_stop(srv);
+		server_free(srv);
+		conf_free(conf);
+		ev_loop_destroy(loop);
+		T_EXPECT(started);
+		T_EXPECT(!false_suspend);
+		T_EXPECT(real_suspend);
+	}
+}
+#endif /* SERVER_TEST_WRAP_SYMBOLS */
+
 /* All listener roles must announce the kernel-assigned endpoint. */
 static bool
 bound_notices_match(const struct server *srv, const struct log_capture *cap)
@@ -9268,6 +9353,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_server_wait_predicates_reject_missing_snapshot),
 	T_CASE(test_server_reload_peer_fixture_partial_allocation),
 	T_CASE(test_server_stream_percentiles_exact_wrapped_merge),
+	T_CASE(test_server_suspend_clock_reinitializes),
 #endif
 	T_CASE(test_server_offline_passive_identity_with_idle_timeout),
 	T_CASE(test_server_offline_ignores_routing_only_peer),

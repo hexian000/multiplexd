@@ -2494,6 +2494,7 @@ read_elapsed(struct server *restrict srv, int_fast64_t *restrict out)
 		/* CLOCK_BOOTTIME is a Linux extension; stop probing it once it
 		 * proves unavailable. */
 		srv->check_uses_boottime = false;
+		srv->check_initialized = false;
 	}
 	if (!clock_unix(&ts)) {
 		return false;
@@ -2526,13 +2527,19 @@ static void suspend_cb(struct ev_loop *loop, ev_check *w, const int revents)
 	int_fast64_t elapsed_ns;
 	if (mono_ns < 0 || !read_elapsed(srv, &elapsed_ns)) {
 		LOGE("suspend check: no usable clock");
+		srv->check_initialized = false;
 		return;
 	}
+	const bool initialized = srv->check_initialized;
+	srv->check_initialized = true;
 	const int_fast64_t mono_delta = mono_ns - srv->last_check_mono_ns;
 	const int_fast64_t elapsed_delta =
 		elapsed_ns - srv->last_check_elapsed_ns;
 	srv->last_check_mono_ns = (int_least64_t)mono_ns;
 	srv->last_check_elapsed_ns = (int_least64_t)elapsed_ns;
+	if (!initialized) {
+		return;
+	}
 
 	/* The monotonic clock stands still across suspend while the boot (or
 	 * wall) clock keeps advancing, so their disagreement is the suspended
@@ -2912,8 +2919,10 @@ bool server_start(struct server *s)
 	s->last_check_mono_ns = (int_least64_t)clock_monotonic_ns();
 	{
 		int_fast64_t elapsed_ns;
+		s->check_initialized = false;
 		if (read_elapsed(s, &elapsed_ns)) {
 			s->last_check_elapsed_ns = (int_least64_t)elapsed_ns;
+			s->check_initialized = s->last_check_mono_ns >= 0;
 		} else {
 			LOGE("suspend check: no usable clock");
 		}

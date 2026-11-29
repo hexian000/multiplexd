@@ -326,6 +326,8 @@ struct server {
 	/* Cleared once the boot clock proves unavailable, pinning the check to
 	 * the wall-clock fallback. */
 	bool check_uses_boottime;
+	/* Baselines are usable only after a successful pair from one source. */
+	bool check_initialized;
 	/* Set by signal_cb on SIGINT/SIGTERM; makes w_maintenance the force-exit
 	 * deadline, gates the early-exit check in handle_closed, and makes
 	 * server_apply_config refuse every further reload. Also set by
