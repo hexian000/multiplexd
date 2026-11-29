@@ -175,7 +175,8 @@ enum escape_ctx { ESCAPE_METRIC, ESCAPE_PLAIN };
 /**
  * @brief Escape an identity for interpolation into text output.
  * @param[out] out Escaped result; always NUL-terminated, truncated to fit.
- * @param outsize Size of out; IDENTITY_ESCAPED_MAX never truncates.
+ * @param outsize Size of out, including the terminator; must be at least 1.
+ * IDENTITY_ESCAPED_MAX never truncates.
  * @param[in] in Identity to escape, NUL-terminated.
  * @param ctx Grammar the escaping must satisfy.
  */

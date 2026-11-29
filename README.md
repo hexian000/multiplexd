@@ -97,7 +97,7 @@ multiplexd supports simultaneous forward and reverse forwarding over a single mu
 ```
 +---------+    +------------+    +------------+    +---------+
 | Local   |    |            |    |            |    | Forward |
-| Apps    |-n->|            |    |            |-n->| Target  |
+| Apps    |-m->|            |    |            |-m->| Target  |
 +---------+    | multiplexd |-1->| multiplexd |    +---------+
 +---------+    |  (client)  |    |  (server)  |    +---------+
 | Reverse |<-n-|            |    |            |<-n-| Remote  |
