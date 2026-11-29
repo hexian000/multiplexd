@@ -529,7 +529,10 @@ handle_stats(struct api_ctx *restrict ctx, const bool stateless, char *query)
 			"Stream Latency", p50_str, p90_str, p99_str, pmax_str);
 	} else {
 		VBUF_APPENDF(
-			ctx->cbuf, "%-20s: %s\n", "Stream Latency", "(never)");
+			ctx->cbuf, "%-20s: %s\n", "Stream Latency",
+			stats->num_stream_establish_samples == 0 ?
+				"(never)" :
+				"(no current samples)");
 	}
 	VBUF_APPENDF(
 		ctx->cbuf,

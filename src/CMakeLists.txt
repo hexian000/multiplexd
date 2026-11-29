@@ -352,7 +352,7 @@ target_compile_definitions(server_test PRIVATE
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_property(TARGET server_test PROPERTY INTERPROCEDURAL_OPTIMIZATION OFF)
     target_link_options(server_test PRIVATE "-Wl,--wrap=realloc,--wrap=server_stats,--wrap=tunnel_stats,--wrap=strdup,--wrap=tls_psk_label")
-    target_link_options(server_test PRIVATE "-Wl,--wrap=strcmp,--wrap=table_next,--wrap=bind,--wrap=clock_gettime")
+    target_link_options(server_test PRIVATE "-Wl,--wrap=strcmp,--wrap=table_next,--wrap=bind,--wrap=clock_gettime,--wrap=malloc")
     target_compile_definitions(server_test PRIVATE SERVER_TEST_WRAP_SYMBOLS=1)
 endif()
 

@@ -2793,6 +2793,41 @@ T_DECLARE_CASE(test_metrics_stream_lifecycle_counters_are_labeled)
 		rctx.buf, "\nmultiplexd_stream_failed_total 41\n"));
 }
 
+/* Closing the final sampled tunnel keeps its lifetime count, not its ring. */
+T_DECLARE_CASE(test_stats_latency_after_last_sampled_tunnel_closes)
+{
+	static struct apifx fx;
+	T_CHECK(apifx_setup(&fx) == 0);
+	T_CLEANUP(apifx_cleanup, &fx);
+	struct tunnel *const t = make_established_tunnel(&fx, 0);
+	T_CHECK(t != NULL);
+	fx.srv.mux_tunnel = t;
+	struct mux_session *const ss = tunnel_session(t);
+	ss->callbacks.on_event(
+		ss->userdata, ss, MUX_EVENT_STREAM_ESTABLISHED,
+		(union mux_event_data){ .stream_established.ns =
+						INT64_C(1000000) });
+	struct resp_wait_ctx before, after, metrics;
+	T_CALL_SUBCASE(assert_exchange, &fx, &before, REQ_STATS_GET);
+	void *owned = NULL;
+	fx.srv.live_tunnels = table_del(fx.srv.live_tunnels, t, &owned);
+	free(owned);
+	fx.srv.mux_tunnel = NULL;
+	struct tunnel_final_counters final;
+	tunnel_close_final(t, &final);
+	fx.srv.counters.closed.num_stream_establish_samples +=
+		final.stream_establish_count;
+	T_CALL_SUBCASE(assert_exchange, &fx, &after, REQ_STATS_GET);
+	T_CALL_SUBCASE(assert_exchange, &fx, &metrics, REQ_METRICS_GET);
+	apifx_teardown(&fx);
+	T_EXPECT(resp_contains(before.buf, "Stream Latency      : P50="));
+	T_EXPECT(resp_contains(
+		after.buf, "Stream Latency      : (no current samples)\n"));
+	T_EXPECT(resp_contains(
+		metrics.buf,
+		"\nmultiplexd_stream_establish_latency_seconds_count 1\n"));
+}
+
 /* Feed the tunnel's real event callback, leaving snapshot collection and HTTP
  * formatting on their production paths. Two distinct sample populations make
  * an identity/tunnel label mix-up observable. */
@@ -4977,6 +5012,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_metrics_buffer_gauges_are_labeled),
 	T_CASE(test_metrics_stream_lifecycle_counters_are_labeled),
 	T_CASE(test_latency_exports_nonzero_observations),
+	T_CASE(test_stats_latency_after_last_sampled_tunnel_closes),
 	T_CASE(test_metrics_reconnects_series_skips_accepted_tunnel),
 	T_CASE(test_metrics_anonymous_labels_need_no_storage),
 	T_CASE(test_metrics_anonymous_tunnel_counted_in_totals_only),

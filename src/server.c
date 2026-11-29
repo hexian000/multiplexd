@@ -3139,73 +3139,69 @@ static void percentiles_from_samples(
 	out->pmax = samples[n - 1];
 }
 
-/* Derive p50/p90/p99 for the selected tunnels. The fixed-size ring fits
- * in a stack buffer. */
-static void calc_tunnel_percentiles(
+/* Fill selected per-tunnel percentiles and merge all populated latency rings.
+ * Reuse the sorted result when the sole contributor already needed a row. */
+static size_t calc_stream_percentiles(
 	struct server_stats *restrict out,
 	const enum tunnel_latency_scope latency)
 {
+	size_t total = 0;
+	size_t contributors = 0;
+	bool single_calculated = false;
+	struct latency_percentiles p;
 	for (size_t i = 0; i < out->num_tunnels; i++) {
-		struct tunnel_stats *const restrict ts = &out->tunnels[i];
-		if (latency == TUNNEL_LATENCY_IDENTIFIED &&
-		    ts->peer_identity == NULL) {
+		struct tunnel_stats *const ts = &out->tunnels[i];
+		const size_t n =
+			MIN(ts->stream_establish_count,
+			    ARRAY_SIZE(ts->stream_establish_ns));
+		if (n == 0) {
 			continue;
 		}
-		const size_t ring = ARRAY_SIZE(ts->stream_establish_ns);
-		const size_t n = MIN(ts->stream_establish_count, ring);
-		if (n == 0) {
+		total += n;
+		contributors++;
+		if (latency == TUNNEL_LATENCY_NONE ||
+		    (latency == TUNNEL_LATENCY_IDENTIFIED &&
+		     ts->peer_identity == NULL)) {
 			continue;
 		}
 		int_fast64_t samples[TUNNEL_ESTABLISH_RING_SIZE];
 		for (size_t j = 0; j < n; j++) {
 			samples[j] = ts->stream_establish_ns[j];
 		}
-		struct latency_percentiles p;
 		percentiles_from_samples(samples, n, &p);
 		ts->stream_establish_p50 = p.p50;
 		ts->stream_establish_p90 = p.p90;
 		ts->stream_establish_p99 = p.p99;
-	}
-}
-
-/* Fill the p50/p90/p99/pmax percentile fields in *out by merging the latency
- * rings of every tunnel in out->tunnels[], accepted ones included -- they carry
- * active opens too.  Returns the sample count. */
-static size_t calc_stream_percentiles(struct server_stats *restrict out)
-{
-	size_t total = 0;
-	for (size_t i = 0; i < out->num_tunnels; i++) {
-		total +=
-			MIN(out->tunnels[i].stream_establish_count,
-			    ARRAY_SIZE(out->tunnels[i].stream_establish_ns));
+		single_calculated = true;
 	}
 	if (total == 0) {
 		return 0;
 	}
-	int_fast64_t *const samples = malloc(total * sizeof(*samples));
-	if (samples == NULL) {
-		LOGOOM();
-		return 0;
-	}
-	/* Gathered inline: the write bound is the same MIN() total was summed
-	 * from, so samples[] cannot overrun. */
-	size_t n = 0;
-	for (size_t i = 0; i < out->num_tunnels; i++) {
-		const struct tunnel_stats *const restrict ts = &out->tunnels[i];
-		const size_t ring = ARRAY_SIZE(ts->stream_establish_ns);
-		const size_t count = MIN(ts->stream_establish_count, ring);
-		for (size_t j = 0; j < count; j++) {
-			samples[n++] = ts->stream_establish_ns[j];
+	if (contributors != 1 || !single_calculated) {
+		int_fast64_t *const samples = malloc(total * sizeof(*samples));
+		if (samples == NULL) {
+			LOGOOM();
+			return 0;
 		}
+		/* The write bound is the same MIN() total was summed from. */
+		size_t n = 0;
+		for (size_t i = 0; i < out->num_tunnels; i++) {
+			const struct tunnel_stats *const ts = &out->tunnels[i];
+			const size_t count =
+				MIN(ts->stream_establish_count,
+				    ARRAY_SIZE(ts->stream_establish_ns));
+			for (size_t j = 0; j < count; j++) {
+				samples[n++] = ts->stream_establish_ns[j];
+			}
+		}
+		percentiles_from_samples(samples, n, &p);
+		free(samples);
 	}
-	struct latency_percentiles p;
-	percentiles_from_samples(samples, n, &p);
 	out->stream_establish_p50 = p.p50;
 	out->stream_establish_p90 = p.p90;
 	out->stream_establish_p99 = p.p99;
 	out->stream_establish_pmax = p.pmax;
-	free(samples);
-	return n;
+	return total;
 }
 
 struct server_stats *server_stats(
@@ -3331,10 +3327,7 @@ struct server_stats *server_stats(
 		out->num_flows += ts->num_flows;
 	}
 
-	if (latency != TUNNEL_LATENCY_NONE) {
-		calc_tunnel_percentiles(out, latency);
-	}
-	out->stream_establish_count = calc_stream_percentiles(out);
+	out->stream_establish_count = calc_stream_percentiles(out, latency);
 	out->evlog = &s->evlog;
 
 	return out;

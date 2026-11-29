@@ -88,6 +88,20 @@ int test_wrap_clock_gettime(clockid_t id, struct timespec *ts)
 	return test_real_clock_gettime(id, ts);
 }
 
+static _Thread_local size_t fail_sample_allocation;
+static _Thread_local size_t sample_allocation_calls;
+void *test_real_malloc(size_t size) __asm__("__real_malloc");
+void *test_wrap_malloc(size_t size) __asm__("__wrap_malloc");
+
+void *test_wrap_malloc(size_t size)
+{
+	if (fail_sample_allocation != 0 && size == fail_sample_allocation) {
+		sample_allocation_calls++;
+		return NULL;
+	}
+	return test_real_malloc(size);
+}
+
 static atomic_uintptr_t fail_realloc_ptr;
 static const struct server *fail_stats_server;
 static bool fail_peer_strdup;
@@ -6841,6 +6855,53 @@ T_DECLARE_CASE(test_server_startup_limit_full_rejects_at_exact_limit)
 }
 
 #ifdef SERVER_TEST_WRAP_SYMBOLS
+T_DECLARE_CASE(test_server_single_ring_reuses_row_percentiles)
+{
+	struct offline_fixture fx;
+	if (!offline_fixture_init(&fx)) {
+		offline_fixture_free(&fx);
+		T_FATAL("offline fixture setup failed");
+	}
+	struct identity_listener pool = { .peer_identity = "peer",
+					  .num_tunnels = 1 };
+	fx.owned[1].pool = &pool;
+	latency_snapshots[0].tunnel = fx.srv.mux_tunnel;
+	latency_snapshots[0].stats = (struct tunnel_stats){ 0 };
+	latency_snapshots[1].tunnel = fx.accepted;
+	latency_snapshots[1].stats =
+		(struct tunnel_stats){ .stream_establish_count = 5,
+				       .stream_establish_ns = { 55, 11, 44, 22,
+								33 } };
+	fail_sample_allocation = 5 * sizeof(int_fast64_t);
+	sample_allocation_calls = 0;
+	struct server_stats *const identified =
+		server_stats(&fx.srv, TUNNEL_LATENCY_IDENTIFIED);
+	struct server_stats *const all =
+		server_stats(&fx.srv, TUNNEL_LATENCY_ALL);
+	const size_t allocations = sample_allocation_calls;
+	fail_sample_allocation = 0;
+	fx.owned[1].pool = NULL;
+	struct server_stats *const anonymous =
+		server_stats(&fx.srv, TUNNEL_LATENCY_IDENTIFIED);
+	latency_snapshots[0].tunnel = NULL;
+	latency_snapshots[1].tunnel = NULL;
+	offline_fixture_free(&fx);
+	const bool correct = identified != NULL && all != NULL &&
+			     anonymous != NULL &&
+			     identified->stream_establish_count == 5 &&
+			     all->stream_establish_count == 5 &&
+			     anonymous->stream_establish_count == 5 &&
+			     identified->stream_establish_p50 == 33 &&
+			     identified->stream_establish_pmax == 55 &&
+			     all->stream_establish_p50 == 33 &&
+			     anonymous->stream_establish_p50 == 33;
+	free(identified);
+	free(all);
+	free(anonymous);
+	T_EXPECT(correct);
+	T_EXPECT_EQ(allocations, (size_t)0);
+}
+
 T_DECLARE_CASE(test_server_stream_percentiles_exact_wrapped_merge)
 {
 	struct offline_fixture fx;
@@ -9353,6 +9414,7 @@ static const struct testing_suite suite[] = {
 	T_CASE(test_server_wait_predicates_reject_missing_snapshot),
 	T_CASE(test_server_reload_peer_fixture_partial_allocation),
 	T_CASE(test_server_stream_percentiles_exact_wrapped_merge),
+	T_CASE(test_server_single_ring_reuses_row_percentiles),
 	T_CASE(test_server_suspend_clock_reinitializes),
 #endif
 	T_CASE(test_server_offline_passive_identity_with_idle_timeout),
